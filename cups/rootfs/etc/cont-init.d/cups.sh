@@ -104,7 +104,7 @@ Listen /run/cups/cups.sock
 
 WebInterface Yes
 DefaultAuthType Basic
-DefaultEncryption Never
+DefaultEncryption IfRequested
 SystemGroup lpadmin
 Browsing Yes
 BrowseLocalProtocols dnssd
@@ -173,9 +173,9 @@ ${AUTH_LOCATION}
   SubscriptionPrivateAccess all
   SubscriptionPrivateValues none
 
-  <Limit Create-Job Print-Job Print-URI Validate-Job>
+  <Limit Create-Job Print-Job Print-URI Validate-Job Get-Job-Attributes Get-Jobs Get-Printer-Attributes>
     AuthType None
-    Order allow,deny
+    Order deny,allow
     Allow localhost
     Allow @LOCAL
     Allow 10.0.0.0/8
@@ -187,7 +187,7 @@ ${AUTH_LOCATION}
 
   <Limit Send-Document Send-URI Hold-Job Release-Job Restart-Job Purge-Jobs Set-Job-Attributes Create-Job-Subscription Renew-Subscription Cancel-Subscription Get-Notifications Reprocess-Job Cancel-Job Cancel-Jobs Cancel-Current-Job Cancel-My-Jobs Suspend-Current-Job Resume-Job Close-Job CUPS-Move-Job CUPS-Get-Document>
     AuthType None
-    Order allow,deny
+    Order deny,allow
     Allow localhost
     Allow @LOCAL
     Allow 10.0.0.0/8

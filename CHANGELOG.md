@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.6.1] — 2026-12-29
+
+- Fix iOS AirPrint `ipps://` retries and duplicate queued jobs:
+  - Change `DefaultEncryption Never` to `DefaultEncryption IfRequested` in
+    `cups.sh` so `ipps://` TLS connections from iOS work cleanly while plain
+    `http://homeassistant.local:631/admin` remains available.
+  - Set `AuthType None` and `Order deny,allow` explicitly in `<Policy default>`
+    for AirPrint/IPP job and status operations (`Create-Job`, `Print-Job`,
+    `Print-URI`, `Validate-Job`, `Get-Job-Attributes`, `Get-Jobs`,
+    `Get-Printer-Attributes`, `Send-Document`, `Send-URI`, `Cancel-Job`, etc.).
+- Add 60-second SHA-256 deduplication in `mt610bt` (storing `sha256` in each
+  `.json` sidecar and checking both waiting `.bin` files and recently printed
+  hashes recorded by `mt610-spooler.py` in `/run/mt610-recent-jobs.json`),
+  draining `stdin` to EOF and exiting `0` without `ERROR:` or
+  `STATE: +offline-report`.
+- Quiet repeated offline log spam in `mt610-spooler.py`: only log `Printer
+  offline ...` when entering the offline state or when the queued count / error
+  reason changes, while continuing to update `/run/mt610-spooler-status.json`.
+
 ## [1.6.0] — 2026-12-29
 
 - Add a modern Home Assistant Ingress dashboard (`MT610 Print Server`, port

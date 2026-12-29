@@ -19,6 +19,8 @@ import time
 OPTIONS_PATH = "/data/options.json"
 SPOOL_DIR = "/data/spool"
 STATUS_PATH = "/run/mt610-spooler-status.json"
+RECENT_JOBS_PATH = "/run/mt610-recent-jobs.json"
+RECENT_WINDOW_S = 120
 
 RFCOMM_CHANNEL = 1
 CONNECT_TIMEOUT_S = 6
@@ -140,6 +142,33 @@ def write_status(
         log(f"Warning: could not write spooler status to {STATUS_PATH}: {exc}")
 
 
+def record_recent_job(digest: str | None) -> None:
+    if not digest:
+        return
+    now_ts = time.time()
+    entries: list[dict] = []
+    try:
+        with open(RECENT_JOBS_PATH, "r", encoding="utf-8") as fh:
+            loaded = json.load(fh)
+        if isinstance(loaded, list):
+            entries = [
+                e for e in loaded
+                if isinstance(e, dict) and (now_ts - float(e.get("printed_at_ts") or 0)) <= RECENT_WINDOW_S
+            ]
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError):
+        entries = []
+
+    entries.append({"sha256": digest, "printed_at_ts": now_ts})
+    tmp_path = f"{RECENT_JOBS_PATH}.tmp"
+    try:
+        os.makedirs(os.path.dirname(RECENT_JOBS_PATH), exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(entries[-50:], fh)
+        os.replace(tmp_path, RECENT_JOBS_PATH)
+    except OSError as exc:
+        log(f"Warning: could not update {RECENT_JOBS_PATH}: {exc}")
+
+
 def remove_spool_file(path: str) -> None:
     for target in (path, sidecar_path_for(path)):
         try:
@@ -174,24 +203,28 @@ def stream_file(sock: socket.socket, path: str) -> tuple[int, Exception | None]:
 
 
 def process_job(
-    mac: str, path: str, pending_count: int, last_printed_at: str | None = None
-) -> tuple[str, str | None, str | None]:
+    mac: str,
+    path: str,
+    pending_count: int,
+    last_printed_at: str | None = None,
+    last_offline_key: tuple[int, str] | None = None,
+) -> tuple[str, str | None, str | None, tuple[int, str] | None]:
     """Attempt to deliver one spooled .bin file.
 
-    Returns (result, last_printed_at, last_error) where result is one of:
-    "printed", "empty", "offline", "retry".
+    Returns (result, last_printed_at, last_error, last_offline_key) where
+    result is one of: "printed", "empty", "offline", "retry".
     """
     filename = os.path.basename(path)
     job_meta = read_job_metadata(path)
     try:
         file_size = os.path.getsize(path)
     except OSError:
-        return "empty", last_printed_at, None
+        return "empty", last_printed_at, None, None
 
     if file_size == 0:
         remove_spool_file(path)
         log(f"Removed empty spool file {filename}.")
-        return "empty", last_printed_at, None
+        return "empty", last_printed_at, None, None
 
     write_status(
         state="printing",
@@ -213,7 +246,9 @@ def process_job(
             except OSError:
                 pass
         reason = getattr(exc, "strerror", None) or str(exc) or exc.__class__.__name__
-        log(f"Printer offline ({reason}); {pending_count} job(s) waiting in spool...")
+        offline_key = (pending_count, reason)
+        if offline_key != last_offline_key:
+            log(f"Printer offline ({reason}); {pending_count} job(s) waiting in spool...")
         write_status(
             state="waiting_for_printer",
             queued_count=pending_count,
@@ -221,7 +256,7 @@ def process_job(
             last_printed_at=last_printed_at,
             last_error=reason,
         )
-        return "offline", last_printed_at, reason
+        return "offline", last_printed_at, reason, offline_key
 
     bytes_sent = 0
     send_exc: Exception | None = None
@@ -249,6 +284,7 @@ def process_job(
         except (OSError, TimeoutError) as exc:
             log(f"Warning: post-send RFCOMM close warning for {filename}: {exc}")
         if bytes_sent > 0:
+            record_recent_job(job_meta.get("sha256"))
             remove_spool_file(path)
 
     if bytes_sent > 0:
@@ -262,10 +298,12 @@ def process_job(
             last_printed_at=printed_at,
             last_error=None,
         )
-        return "printed", printed_at, None
+        return "printed", printed_at, None, None
 
     err_reason = getattr(send_exc, "strerror", None) or str(send_exc) or "send failed"
-    log(f"Warning: failed before sending any bytes for {filename}: {send_exc}; will retry.")
+    offline_key = (pending_count, err_reason)
+    if offline_key != last_offline_key:
+        log(f"Warning: failed before sending any bytes for {filename}: {send_exc}; will retry.")
     write_status(
         state="waiting_for_printer",
         queued_count=pending_count,
@@ -273,7 +311,7 @@ def process_job(
         last_printed_at=last_printed_at,
         last_error=err_reason,
     )
-    return "retry", last_printed_at, err_reason
+    return "retry", last_printed_at, err_reason, offline_key
 
 
 def main() -> int:
@@ -290,6 +328,7 @@ def main() -> int:
 
     last_printed_at: str | None = None
     last_error: str | None = None
+    last_offline_key: tuple[int, str] | None = None
     write_status(
         state="idle",
         queued_count=len(list_pending_jobs()),
@@ -301,8 +340,8 @@ def main() -> int:
     while not _stop_event.is_set():
         pending = list_pending_jobs()
         if not pending:
-            if last_error is not None:
-                last_error = None
+            last_error = None
+            last_offline_key = None
             write_status(
                 state="idle",
                 queued_count=0,
@@ -313,8 +352,12 @@ def main() -> int:
             _stop_event.wait(IDLE_POLL_S)
             continue
 
-        result, last_printed_at, last_error = process_job(
-            mac, pending[0], len(pending), last_printed_at=last_printed_at
+        result, last_printed_at, last_error, last_offline_key = process_job(
+            mac,
+            pending[0],
+            len(pending),
+            last_printed_at=last_printed_at,
+            last_offline_key=last_offline_key,
         )
         if result in ("offline", "retry"):
             _stop_event.wait(OFFLINE_RETRY_S)
