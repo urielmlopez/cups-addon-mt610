@@ -4,9 +4,9 @@
 Watches /data/spool/*.bin (oldest-first / FIFO). When no files are queued it
 sleeps without making any Bluetooth calls. When a file is queued it resolves
 the SPP RFCOMM channel (cached after SDP discovery, fallback channel 1),
-connects over AF_BLUETOOTH / BTPROTO_RFCOMM, streams paced 1024-byte chunks,
-and deletes the .bin + .json files as soon as bytes_sent > 0 so a job can
-never print twice.
+connects over AF_BLUETOOTH / BTPROTO_RFCOMM, streams 4096-byte chunks at full
+speed, auto-heals a wedged hci0 adapter (with cooldown), and deletes the
+.bin + .json files as soon as bytes_sent > 0 so a job can never print twice.
 
 Send SIGUSR1 to /run/mt610-spooler.pid to wake the worker immediately.
 """
@@ -41,8 +41,10 @@ OFFLINE_RETRY_S = 15
 OFFLINE_LOG_INTERVAL_S = 300
 BETWEEN_JOBS_S = 2
 POST_SEND_FLUSH_S = 0.5
-CHUNK_SIZE = 1024
-CHUNK_PACE_S = 0.015
+CHUNK_SIZE = 4096
+BT_RESET_COOLDOWN_S = 120
+BT_RESET_AFTER_FAILS = 4
+BT_RESET_POWER_SLEEP_S = 2
 
 MAC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
 CHANNEL_RE = re.compile(r"Channel:\s*(\d+)", re.IGNORECASE)
@@ -228,10 +230,63 @@ def remove_spool_file(path: str) -> None:
             log(f"Warning: failed to remove spool file {os.path.basename(target)}: {exc}")
 
 
-def lookup_rfcomm_channel(mac: str) -> tuple[int, bool]:
+def reset_bluetooth_adapter(reason: str) -> bool:
+    """Power-cycle hci0 via bluetoothctl (fallback: hciconfig hci0 reset)."""
+    log(f"Resetting Bluetooth adapter to clear wedged state (reason: {reason})")
+    env = os.environ.copy()
+    if os.path.exists(HOST_DBUS_SOCKET):
+        env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+
+    try:
+        r_off = subprocess.run(
+            ["bluetoothctl", "power", "off"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            env=env,
+            check=False,
+        )
+        time.sleep(BT_RESET_POWER_SLEEP_S)
+        r_on = subprocess.run(
+            ["bluetoothctl", "power", "on"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            env=env,
+            check=False,
+        )
+        time.sleep(BT_RESET_POWER_SLEEP_S)
+        if r_off.returncode == 0 and r_on.returncode == 0:
+            log("Bluetooth adapter reset complete via bluetoothctl.")
+            return True
+        err = (r_on.stderr or r_off.stderr or r_on.stdout or r_off.stdout or "").strip()
+        log(f"Warning: bluetoothctl power cycle returned non-zero ({err}); trying hciconfig hci0 reset.")
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        log(f"Warning: bluetoothctl reset failed ({exc}); trying hciconfig hci0 reset.")
+
+    try:
+        r_hci = subprocess.run(
+            ["hciconfig", "hci0", "reset"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        time.sleep(BT_RESET_POWER_SLEEP_S)
+        if r_hci.returncode == 0:
+            log("Bluetooth adapter reset complete via hciconfig hci0 reset.")
+            return True
+        err = (r_hci.stderr or r_hci.stdout or "").strip()
+        log(f"Warning: hciconfig hci0 reset failed (rc={r_hci.returncode}): {err}")
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        log(f"Warning: hciconfig hci0 reset failed ({exc}).")
+    return False
+
+
+def lookup_rfcomm_channel(mac: str) -> tuple[int, bool, bool]:
     """Query BlueZ SDP for the SPP (0x1101) RFCOMM channel.
 
-    Returns (channel, discovered_via_sdp). Falls back to DEFAULT_CHANNEL (1).
+    Returns (channel, discovered_via_sdp, hit_ealready). Falls back to DEFAULT_CHANNEL (1).
     """
     try:
         result = subprocess.run(
@@ -242,8 +297,11 @@ def lookup_rfcomm_channel(mac: str) -> tuple[int, bool]:
             check=False,
         )
         output = result.stdout or ""
+        combined = f"{output}\n{result.stderr or ''}"
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return DEFAULT_CHANNEL, False
+        return DEFAULT_CHANNEL, False, False
+
+    hit_ealready = bool(re.search(r"(Operation already in progress|EALREADY)", combined, re.IGNORECASE))
 
     blocks = re.split(r"(?=Service Name:)", output)
     fallback_channel: int | None = None
@@ -257,12 +315,12 @@ def lookup_rfcomm_channel(mac: str) -> tuple[int, bool]:
         if fallback_channel is None:
             fallback_channel = ch
         if re.search(r"(Serial Port|SPP|0x1101)", block, re.IGNORECASE):
-            return ch, True
+            return ch, True, hit_ealready
 
     if fallback_channel is not None:
-        return fallback_channel, True
+        return fallback_channel, True, hit_ealready
 
-    return DEFAULT_CHANNEL, False
+    return DEFAULT_CHANNEL, False, hit_ealready
 
 
 def check_bluez_pairing(mac: str) -> str | None:
@@ -335,7 +393,7 @@ def _connect_once(mac: str, channel: int) -> tuple[socket.socket | None, Excepti
 
 
 def stream_file(sock: socket.socket, path: str) -> tuple[int, Exception | None]:
-    """Stream raster data in paced 1024-byte chunks to avoid overflowing the MT610 buffer."""
+    """Stream raster data in 4096-byte chunks with no artificial pacing delay."""
     bytes_sent = 0
     try:
         with open(path, "rb") as fh:
@@ -355,8 +413,6 @@ def stream_file(sock: socket.socket, path: str) -> tuple[int, Exception | None]:
                         )
                     offset += written
                     bytes_sent += written
-                if CHUNK_PACE_S > 0:
-                    time.sleep(CHUNK_PACE_S)
     except (OSError, TimeoutError) as exc:
         return bytes_sent, exc
     return bytes_sent, None
@@ -371,24 +427,27 @@ def process_job(
     last_offline_log_ts: float = 0.0,
     cached_channel: int | None = None,
     force_log: bool = False,
-) -> tuple[str, str | None, str | None, int | None, float, int | None]:
+    consecutive_connect_fails: int = 0,
+    last_bt_reset_ts: float | None = None,
+) -> tuple[str, str | None, str | None, int | None, float, int | None, int, float | None]:
     """Attempt to deliver one spooled .bin file.
 
     Returns:
         (result, last_printed_at, last_error, last_offline_count,
-         last_offline_log_ts, cached_channel)
+         last_offline_log_ts, cached_channel, consecutive_connect_fails,
+         last_bt_reset_ts)
     """
     filename = os.path.basename(path)
     job_meta = read_job_metadata(path)
     try:
         file_size = os.path.getsize(path)
     except OSError:
-        return "empty", last_printed_at, None, None, 0.0, cached_channel
+        return "empty", last_printed_at, None, None, 0.0, cached_channel, consecutive_connect_fails, last_bt_reset_ts
 
     if file_size == 0:
         remove_spool_file(path)
         log(f"Removed empty spool file {filename}.")
-        return "empty", last_printed_at, None, None, 0.0, cached_channel
+        return "empty", last_printed_at, None, None, 0.0, cached_channel, consecutive_connect_fails, last_bt_reset_ts
 
     # Never report "printing" before sock.connect() actually succeeds.
     write_status(
@@ -399,12 +458,21 @@ def process_job(
         last_error=None,
     )
 
+    def can_reset_bt() -> bool:
+        return last_bt_reset_ts is None or (time.monotonic() - last_bt_reset_ts) >= BT_RESET_COOLDOWN_S
+
     ran_sdp = False
+    sdp_ealready = False
     if cached_channel is not None:
         channel = cached_channel
     else:
-        channel, discovered = lookup_rfcomm_channel(mac)
+        channel, discovered, sdp_ealready = lookup_rfcomm_channel(mac)
         ran_sdp = True
+        if sdp_ealready and can_reset_bt() and not _stop_event.is_set():
+            reset_bluetooth_adapter("sdptool EALREADY (Operation already in progress)")
+            last_bt_reset_ts = time.monotonic()
+            consecutive_connect_fails = 0
+            channel, discovered, sdp_ealready = lookup_rfcomm_channel(mac)
         if discovered:
             cached_channel = channel
             log(f"SDP resolved SPP RFCOMM channel {channel} for {mac}.")
@@ -430,6 +498,28 @@ def process_job(
     if sock is None:
         err_no = getattr(conn_exc, "errno", None)
         reason = getattr(conn_exc, "strerror", None) or str(conn_exc) or conn_exc.__class__.__name__
+        is_ealready = err_no == errno.EALREADY or "already in progress" in str(conn_exc).lower()
+        consecutive_connect_fails += 1
+
+        if (
+            can_reset_bt()
+            and not _stop_event.is_set()
+            and (is_ealready or consecutive_connect_fails >= BT_RESET_AFTER_FAILS)
+        ):
+            reset_reason = (
+                f"connect EALREADY (errno {errno.EALREADY})"
+                if is_ealready
+                else f"{consecutive_connect_fails} consecutive failed attempts ({reason})"
+            )
+            reset_bluetooth_adapter(reset_reason)
+            last_bt_reset_ts = time.monotonic()
+            consecutive_connect_fails = 0
+            sock, conn_exc = _connect_once(mac, channel)
+            if sock is None:
+                err_no = getattr(conn_exc, "errno", None)
+                reason = getattr(conn_exc, "strerror", None) or str(conn_exc) or conn_exc.__class__.__name__
+
+    if sock is None:
         phase_err = f"connect(ch={channel}): {reason}"
         now = time.monotonic()
         should_log = (
@@ -455,9 +545,19 @@ def process_job(
             last_printed_at=last_printed_at,
             last_error=phase_err,
         )
-        return "offline", last_printed_at, phase_err, pending_count, last_offline_log_ts, cached_channel
+        return (
+            "offline",
+            last_printed_at,
+            phase_err,
+            pending_count,
+            last_offline_log_ts,
+            cached_channel,
+            consecutive_connect_fails,
+            last_bt_reset_ts,
+        )
 
-    # Connected — NOW transition dashboard state to "printing".
+    # Connected — NOW transition dashboard state to "printing" and clear fail counter.
+    consecutive_connect_fails = 0
     write_status(
         state="printing",
         queued_count=pending_count,
@@ -509,7 +609,7 @@ def process_job(
             last_printed_at=printed_at,
             last_error=None,
         )
-        return "printed", printed_at, None, None, 0.0, cached_channel
+        return "printed", printed_at, None, None, 0.0, cached_channel, 0, last_bt_reset_ts
 
     err_no = getattr(send_exc, "errno", None)
     err_reason = getattr(send_exc, "strerror", None) or str(send_exc) or "send failed"
@@ -538,7 +638,16 @@ def process_job(
         last_printed_at=last_printed_at,
         last_error=phase_err,
     )
-    return "retry", last_printed_at, phase_err, pending_count, last_offline_log_ts, cached_channel
+    return (
+        "retry",
+        last_printed_at,
+        phase_err,
+        pending_count,
+        last_offline_log_ts,
+        cached_channel,
+        consecutive_connect_fails,
+        last_bt_reset_ts,
+    )
 
 
 def main() -> int:
@@ -559,7 +668,8 @@ def main() -> int:
     log(
         f"Started Bluetooth spooler for {mac} "
         f"(SDP cached + fallback ch {DEFAULT_CHANNEL}, timeout={CONNECT_TIMEOUT_S}s, "
-        f"chunk={CHUNK_SIZE}B, pace={int(CHUNK_PACE_S * 1000)}ms, spool={SPOOL_DIR})."
+        f"chunk={CHUNK_SIZE}B, auto_reset_after={BT_RESET_AFTER_FAILS} fails, "
+        f"cooldown={BT_RESET_COOLDOWN_S}s, spool={SPOOL_DIR})."
     )
 
     last_printed_at: str | None = None
@@ -567,6 +677,8 @@ def main() -> int:
     last_offline_count: int | None = None
     last_offline_log_ts = 0.0
     cached_channel: int | None = None
+    consecutive_connect_fails = 0
+    last_bt_reset_ts: float | None = None
 
     try:
         write_status(
@@ -583,6 +695,7 @@ def main() -> int:
                 last_error = None
                 last_offline_count = None
                 last_offline_log_ts = 0.0
+                consecutive_connect_fails = 0
                 _manual_retry_requested = False
                 write_status(
                     state="idle",
@@ -597,7 +710,16 @@ def main() -> int:
             force_log = _manual_retry_requested
             _manual_retry_requested = False
 
-            result, last_printed_at, last_error, last_offline_count, last_offline_log_ts, cached_channel = process_job(
+            (
+                result,
+                last_printed_at,
+                last_error,
+                last_offline_count,
+                last_offline_log_ts,
+                cached_channel,
+                consecutive_connect_fails,
+                last_bt_reset_ts,
+            ) = process_job(
                 mac,
                 pending[0],
                 len(pending),
@@ -606,6 +728,8 @@ def main() -> int:
                 last_offline_log_ts=last_offline_log_ts,
                 cached_channel=cached_channel,
                 force_log=force_log,
+                consecutive_connect_fails=consecutive_connect_fails,
+                last_bt_reset_ts=last_bt_reset_ts,
             )
             if result in ("offline", "retry"):
                 _wait_wakeable(OFFLINE_RETRY_S)

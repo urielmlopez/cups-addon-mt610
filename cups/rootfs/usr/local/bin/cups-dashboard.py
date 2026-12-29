@@ -22,6 +22,7 @@ SPOOL_DIR = "/data/spool"
 OPTIONS_PATH = "/data/options.json"
 SPOOLER_STATUS_PATH = "/run/mt610-spooler-status.json"
 SPOOLER_PID_PATH = "/run/mt610-spooler.pid"
+HOST_DBUS_SOCKET = "/run/dbus/system_bus_socket"
 AVAHI_SOCKET = "/run/avahi-daemon/socket"
 PPD_DIR = "/config/ppd"
 TESTPRINT_CANDIDATES = (
@@ -340,6 +341,65 @@ def trigger_spooler_retry() -> tuple[bool, str, int]:
         return False, f"Failed to signal spooler: {exc}", HTTPStatus.INTERNAL_SERVER_ERROR
 
     return True, "Triggered immediate Bluetooth retry", HTTPStatus.OK
+
+
+def reset_bluetooth_and_retry() -> tuple[bool, str, int]:
+    """Power-cycle hci0 via bluetoothctl (fallback: hciconfig) and wake spooler."""
+    env = os.environ.copy()
+    if os.path.exists(HOST_DBUS_SOCKET):
+        env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+
+    reset_ok = False
+    reset_err = ""
+    try:
+        r_off = subprocess.run(
+            ["bluetoothctl", "power", "off"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            env=env,
+            check=False,
+        )
+        time.sleep(2)
+        r_on = subprocess.run(
+            ["bluetoothctl", "power", "on"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            env=env,
+            check=False,
+        )
+        if r_off.returncode == 0 and r_on.returncode == 0:
+            reset_ok = True
+        else:
+            reset_err = (r_on.stderr or r_off.stderr or r_on.stdout or r_off.stdout or "").strip()
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        reset_err = str(exc)
+
+    if not reset_ok:
+        try:
+            r_hci = subprocess.run(
+                ["hciconfig", "hci0", "reset"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if r_hci.returncode == 0:
+                reset_ok = True
+            else:
+                reset_err = (r_hci.stderr or r_hci.stdout or reset_err or "hciconfig failed").strip()
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+            reset_err = str(exc) if not reset_err else f"{reset_err}; {exc}"
+
+    if not reset_ok:
+        return False, f"Failed to reset Bluetooth adapter: {reset_err}", HTTPStatus.INTERNAL_SERVER_ERROR
+
+    time.sleep(1)
+    retry_ok, retry_msg, _ = trigger_spooler_retry()
+    if retry_ok:
+        return True, "Bluetooth adapter reset; triggered spooler retry", HTTPStatus.OK
+    return True, f"Bluetooth adapter reset ({retry_msg})", HTTPStatus.OK
 
 
 def validate_printer_name(raw_name: str) -> str | None:
@@ -929,6 +989,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="actions">
         <span class="brand-sub" id="lastPrintedText"></span>
         <button class="btn btn-sm btn-primary" id="retrySpoolBtn" disabled>Retry Now</button>
+        <button class="btn btn-sm" id="resetBtBtn">Reset BT</button>
         <button class="btn btn-sm btn-danger" id="clearSpoolBtn" disabled>Clear All</button>
       </div>
     </div>
@@ -1249,6 +1310,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
   });
 
+  document.getElementById("resetBtBtn").addEventListener("click", async () => {
+    const btn = document.getElementById("resetBtBtn");
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Resetting BT...";
+    try {
+      const res = await apiFetch("api/bluetooth/reset", { method: "POST" });
+      showToast(res.message || "Bluetooth adapter reset");
+      setTimeout(refreshAll, 1000);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.textContent = orig;
+      btn.disabled = false;
+    }
+  });
+
   document.getElementById("printerContainer").addEventListener("click", async (ev) => {
     const btn = ev.target.closest("button[data-action]");
     if (!btn) return;
@@ -1341,6 +1419,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self._drain_body()
         path = self._normalized_path()
+
+        if path == "/api/bluetooth/reset":
+            ok, msg, status = reset_bluetooth_and_retry()
+            self._send_json({"ok": ok, "message": msg} if ok else {"error": msg}, status)
+            return
 
         if path == "/api/spool/retry":
             ok, msg, status = trigger_spooler_retry()

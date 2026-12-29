@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.6.4] — 2026-12-29
+
+- Revert RFCOMM send throttling in `mt610-spooler.py` back to `4096`-byte
+  chunks with `0ms` artificial pacing delay so jobs stream and start printing
+  immediately.
+- Auto-heal wedged Raspberry Pi 4 `hci0` Bluetooth adapter in
+  `mt610-spooler.py` (only when jobs are waiting in `/data/spool/`):
+  - Add `reset_bluetooth_adapter()` (`bluetoothctl power off`, sleep 2s,
+    `bluetoothctl power on`, sleep 2s, with `hciconfig hci0 reset` fallback)
+    using the host D-Bus socket `/run/dbus/system_bus_socket`.
+  - Trigger immediately on `errno.EALREADY` (`114`) from `sdptool` or
+    `connect()`, or after `4` consecutive failed connection attempts, guarded
+    by a `120`-second cooldown.
+- Add one-click **Reset BT** button next to **Retry Now** in the Spool Queue
+  card backed by `POST api/bluetooth/reset`, which power-cycles the adapter and
+  wakes `mt610-spooler.py` via `SIGUSR1`.
+
 ## [1.6.3] — 2026-12-29
 
 - Fix Bluetooth `Connection reset by peer` (`ECONNRESET`) on large photo jobs
