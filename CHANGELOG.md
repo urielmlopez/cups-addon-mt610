@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.6.3] — 2026-12-29
+
+- Fix Bluetooth `Connection reset by peer` (`ECONNRESET`) on large photo jobs
+  (`mt610-spooler.py`):
+  - Reduce RFCOMM chunk size from `4096` to `1024` bytes with a `15ms` pacing
+    delay between chunks so 200+ KB photos do not overflow the MT610 buffer.
+  - Cache the SDP-discovered RFCOMM channel and add a `0.5s` settle delay after
+    `sdptool` exits (plus one direct retry on `ECONNRESET`) to avoid L2CAP ACL
+    teardown collisions.
+  - Log the exact failure phase (`connect(ch=N, errno=...)` vs.
+    `send(ch=N, bytes_sent=X/Y, errno=...)`) and run a host BlueZ pairing/trust
+    check on `ECONNRESET` (auto-trusting if known, or logging a clear hint).
+- Stop dashboard flickering & add **Retry Now** (`mt610-spooler.py` &
+  `cups-dashboard.py`):
+  - Report `state="connecting"` during the handshake and only transition to
+    `"printing"` after `sock.connect()` succeeds.
+  - Add `/run/mt610-spooler.pid` + `SIGUSR1` instant wake handler, exposed as
+    `POST api/spool/retry` and a **Retry Now** button next to **Clear All**.
+- Add matching blue rounded-square printer icons (`cups/icon.png` 256×256 and
+  `cups/logo.png` 512×512) matching the `MT610 Print Server` dashboard header.
+
 ## [1.6.2] — 2026-12-29
 
 - Fix Bluetooth spooler connection timeouts (`mt610-spooler.py`):
