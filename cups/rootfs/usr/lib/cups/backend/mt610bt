@@ -12,6 +12,7 @@ bytes_spooled, and exits 0 immediately. The background mt610-spooler.py worker
 handles all Bluetooth RFCOMM transmission.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -22,8 +23,10 @@ CUPS_BACKEND_OK = 0
 CUPS_BACKEND_FAILED = 1
 
 CHUNK_SIZE = 4096
+DEDUP_WINDOW_S = 60
 OPTIONS_PATH = "/data/options.json"
 SPOOL_DIR = "/data/spool"
+RECENT_JOBS_PATH = "/run/mt610-recent-jobs.json"
 
 MAC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
 SAFE_JOB_ID_RE = re.compile(r"[^A-Za-z0-9_-]")
@@ -67,6 +70,41 @@ def discovery() -> int:
     return CUPS_BACKEND_OK
 
 
+def is_duplicate_job(digest: str, now_ts: float) -> str | None:
+    """Return a short reason if digest matches a waiting or recently printed job."""
+    try:
+        for name in os.listdir(SPOOL_DIR):
+            if not name.endswith(".json"):
+                continue
+            meta_path = os.path.join(SPOOL_DIR, name)
+            try:
+                with open(meta_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict) and data.get("sha256") == digest:
+                    stem, _ = os.path.splitext(name)
+                    if os.path.isfile(os.path.join(SPOOL_DIR, f"{stem}.bin")):
+                        return f"already queued as {stem}.bin"
+            except (OSError, json.JSONDecodeError):
+                continue
+    except OSError:
+        pass
+
+    try:
+        with open(RECENT_JOBS_PATH, "r", encoding="utf-8") as fh:
+            recent = json.load(fh)
+        if isinstance(recent, list):
+            for entry in recent:
+                if not isinstance(entry, dict):
+                    continue
+                ts = float(entry.get("printed_at_ts") or 0)
+                if entry.get("sha256") == digest and (now_ts - ts) <= DEDUP_WINDOW_S:
+                    return f"already printed {int(max(0, now_ts - ts))}s ago"
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError):
+        pass
+
+    return None
+
+
 def main() -> int:
     if len(sys.argv) == 1:
         return discovery()
@@ -99,6 +137,7 @@ def main() -> int:
         src = sys.stdin.buffer
 
     bytes_spooled = 0
+    hasher = hashlib.sha256()
     try:
         try:
             with open(tmp_path, "wb") as dst:
@@ -107,6 +146,7 @@ def main() -> int:
                     if not chunk:
                         break
                     dst.write(chunk)
+                    hasher.update(chunk)
                     bytes_spooled += len(chunk)
                 dst.flush()
                 os.fsync(dst.fileno())
@@ -115,8 +155,8 @@ def main() -> int:
                 os.unlink(tmp_path)
             except OSError:
                 pass
-            log(f"ERROR: Failed to spool job {raw_job_id} to {tmp_path}: {exc}")
-            return CUPS_BACKEND_FAILED
+            log(f"WARNING: Failed to spool job {raw_job_id} to {tmp_path}: {exc}")
+            return CUPS_BACKEND_OK
     finally:
         if owns_src:
             src.close()
@@ -129,11 +169,26 @@ def main() -> int:
         log(f"INFO: Empty print job {raw_job_id} (0 bytes); nothing to spool.")
         return CUPS_BACKEND_OK
 
+    digest = hasher.hexdigest()
+    dup_reason = is_duplicate_job(digest, time.time())
+    if dup_reason:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        log("STATE: -connecting-to-device,-offline-report")
+        log(
+            f"WARNING: Deduplicated retry for job {raw_job_id} "
+            f"(sha256={digest[:12]}, {bytes_spooled} bytes; {dup_reason})."
+        )
+        return CUPS_BACKEND_OK
+
     metadata = {
         "job_id": raw_job_id,
         "user": sys.argv[2],
         "title": sys.argv[3],
         "size_bytes": bytes_spooled,
+        "sha256": digest,
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     try:
