@@ -4,6 +4,14 @@ This Home Assistant add-on runs CUPS with AirPrint/Avahi support on Debian Bookw
 
 On `aarch64` (Raspberry Pi 4 / Home Assistant OS), the vendor's `x86_64` `raster-mt610` filter runs via `qemu-user-static` with an explicit wrapper—no host `binfmt_misc` configuration is required.
 
+## Ingress Dashboard (Sidebar UI)
+
+This add-on provides a built-in **MT610 Print Server** dashboard via Home Assistant Ingress (enable **Show in sidebar** on the add-on's Info tab):
+
+- **Live status header**: Shows overall server/spooler state (`Online`, `Waiting for Printer`, `Printing`, or `CUPS Offline`) with automatic dark/light theme support.
+- **Summary cards**: Live printer counts, jobs waiting in `/data/spool/`, AirPrint/Avahi health, and CUPS server uptime.
+- **Printer & spool controls**: Print a test page, pause or resume queues, inspect waiting Bluetooth jobs with size and queued time, cancel individual jobs or clear the spool, and jump straight to the raw CUPS `:631` admin interface.
+
 ## Configuration Options
 
 - `admin_username` / `admin_password`: Credentials for the CUPS admin web UI (defaults: `admin` / `admin`).
@@ -36,11 +44,16 @@ On `aarch64` (Raspberry Pi 4 / Home Assistant OS), the vendor's `x86_64` `raster
 4. Give the queue a name (e.g. `MT610_BT`), enable **Share This Printer**, and select the pre-installed **iDPRT MT610** PPD/driver.
 5. Complete the wizard.
 
-### Startup Recovery & Offline Handling
+### Decoupled Bluetooth Spooler & Offline Handling
 
-On startup, once CUPS is running, existing `mt610bt://` queues are automatically unpaused (`cupsenable`), set to accept jobs (`cupsaccept`), and shared for AirPrint (`printer-is-shared=true`).
+Bluetooth printing uses a decoupled spooler architecture:
 
-The managed `cupsd.conf` sets `JobRetryLimit 1` and `JobRetryInterval 15`, so if you print while the printer is powered off or out of range, CUPS stops retrying instead of looping indefinitely.
+1. When you print via AirPrint or CUPS, the `mt610bt` backend writes the filtered raster data once to `/data/spool/<unix_ms>_job<job_id>.bin` (atomically via `.tmp` + rename) and immediately exits `0`—AirPrint finishes right away and CUPS never pauses or retries.
+2. When `bluetooth_mac` is configured, the background worker (`/usr/local/bin/mt610-spooler.py`) checks `/data/spool/*.bin` in FIFO order:
+   - If the spool is empty, it sleeps 2 seconds with **zero Bluetooth traffic**.
+   - If a job is waiting and the MT610 is powered off, it logs once per waiting cycle and retries every 15 seconds.
+   - As soon as the MT610 connects over RFCOMM channel 1, it streams the file once, waits `0.5s` to flush, closes the socket cleanly, and deletes the `.bin` file as soon as `bytes_sent > 0` so the job never prints twice.
+   - Multiple queued jobs pause 2 seconds between prints.
 
 ## Persistence
 

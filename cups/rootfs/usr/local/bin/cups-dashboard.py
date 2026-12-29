@@ -1,0 +1,1350 @@
+#!/usr/bin/env python3
+"""Home Assistant Ingress dashboard server for MT610 Print Server.
+
+Listens on 0.0.0.0:8099 and serves a Matter Hub-inspired single-file web UI
+plus JSON API endpoints under relative paths for Home Assistant Ingress.
+"""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse
+
+LISTEN_HOST = "0.0.0.0"
+LISTEN_PORT = 8099
+SPOOL_DIR = "/data/spool"
+OPTIONS_PATH = "/data/options.json"
+SPOOLER_STATUS_PATH = "/run/mt610-spooler-status.json"
+AVAHI_SOCKET = "/run/avahi-daemon/socket"
+PPD_DIR = "/config/ppd"
+TESTPRINT_CANDIDATES = (
+    "/usr/share/cups/data/testprint",
+    "/usr/share/cups/data/default-testpage.pdf",
+)
+
+START_MONO = time.monotonic()
+
+SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.(bin|json)$")
+SAFE_PRINTER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+MAC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
+
+
+def log(msg: str) -> None:
+    print(f"[cups-dashboard] {msg}", flush=True)
+
+
+def run_cmd(cmd: list[str], timeout: int = 8) -> tuple[int, str, str]:
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return res.returncode, res.stdout or "", res.stderr or ""
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        return 1, "", str(exc)
+
+
+def format_mac(raw: str) -> str | None:
+    compact = raw.strip().replace(":", "").replace("-", "").upper()
+    if MAC_HEX_RE.match(compact):
+        return ":".join(compact[i:i + 2] for i in range(0, 12, 2))
+    return None
+
+
+def read_options() -> dict:
+    try:
+        with open(OPTIONS_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return {}
+
+
+def read_spooler_status() -> dict:
+    opts = read_options()
+    bt_mac = format_mac(str(opts.get("bluetooth_mac") or ""))
+    default = {
+        "state": "idle",
+        "queued_count": 0,
+        "current_job": None,
+        "last_printed_at": None,
+        "last_error": None,
+        "updated_at": None,
+        "configured": bool(bt_mac),
+        "bluetooth_mac": bt_mac,
+    }
+    try:
+        with open(SPOOLER_STATUS_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            default.update(data)
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        pass
+    return default
+
+
+def list_spool_jobs() -> list[dict]:
+    if not os.path.isdir(SPOOL_DIR):
+        return []
+    try:
+        bin_names = sorted(
+            name for name in os.listdir(SPOOL_DIR)
+            if name.endswith(".bin") and os.path.isfile(os.path.join(SPOOL_DIR, name))
+        )
+    except OSError:
+        return []
+
+    jobs: list[dict] = []
+    for name in bin_names:
+        bin_path = os.path.join(SPOOL_DIR, name)
+        stem, _ = os.path.splitext(name)
+        meta_path = os.path.join(SPOOL_DIR, f"{stem}.json")
+
+        entry: dict | None = None
+        try:
+            with open(meta_path, "r", encoding="utf-8") as fh:
+                parsed = json.load(fh)
+            if isinstance(parsed, dict):
+                entry = parsed
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            entry = None
+
+        try:
+            st = os.stat(bin_path)
+            fallback_size = st.st_size
+            fallback_created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime))
+        except OSError:
+            fallback_size = 0
+            fallback_created = None
+
+        job_id_match = re.search(r"_job([^.]+)\.bin$", name)
+        fallback_job_id = job_id_match.group(1) if job_id_match else stem
+
+        if entry is None:
+            entry = {}
+
+        jobs.append({
+            "filename": name,
+            "job_id": str(entry.get("job_id") or fallback_job_id),
+            "user": str(entry.get("user") or "airprint"),
+            "title": str(entry.get("title") or name),
+            "size_bytes": int(entry.get("size_bytes") if entry.get("size_bytes") is not None else fallback_size),
+            "created_at": entry.get("created_at") or fallback_created,
+        })
+    return jobs
+
+
+def read_ppd_default_media(printer_name: str) -> str | None:
+    ppd_path = os.path.join(PPD_DIR, f"{printer_name}.ppd")
+    try:
+        with open(ppd_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("*DefaultPageSize:"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return None
+
+
+def parse_lpoptions(text: str) -> dict[str, str]:
+    opts: dict[str, str] = {}
+    for match in re.finditer(r"([A-Za-z0-9_.-]+)=('[^']*'|\"[^\"]*\"|\S+)", text):
+        key = match.group(1)
+        val = match.group(2).strip("'\"")
+        opts[key] = val
+    return opts
+
+
+def get_printers() -> list[dict]:
+    printers: dict[str, dict] = {}
+
+    rc_v, out_v, _ = run_cmd(["lpstat", "-v"])
+    if rc_v == 0:
+        for line in out_v.splitlines():
+            m = re.match(r"^device for\s+(\S+):\s+(\S+)", line.strip())
+            if not m:
+                continue
+            name = m.group(1).rstrip(":")
+            uri = m.group(2)
+            bt_mac = None
+            if uri.lower().startswith("mt610bt://"):
+                bt_mac = format_mac(urlparse(uri).netloc)
+            printers[name] = {
+                "name": name,
+                "uri": uri,
+                "bluetooth_mac": bt_mac,
+                "state": "unknown",
+                "status_text": "",
+                "accepting": True,
+                "default_media": None,
+                "shared": False,
+            }
+
+    rc_p, out_p, _ = run_cmd(["lpstat", "-p"])
+    if rc_p == 0:
+        current_name = None
+        for line in out_p.splitlines():
+            m = re.match(r"^printer\s+(\S+)\s+(.*)$", line.strip())
+            if m:
+                current_name = m.group(1)
+                rest = m.group(2)
+                entry = printers.setdefault(current_name, {
+                    "name": current_name,
+                    "uri": "",
+                    "bluetooth_mac": None,
+                    "state": "unknown",
+                    "status_text": "",
+                    "accepting": True,
+                    "default_media": None,
+                    "shared": False,
+                })
+                low = rest.lower()
+                if "disabled" in low:
+                    entry["state"] = "disabled"
+                elif "now printing" in low or "printing" in low:
+                    entry["state"] = "printing"
+                elif "is idle" in low:
+                    entry["state"] = "idle"
+                else:
+                    entry["state"] = "unknown"
+                entry["status_text"] = rest.strip()
+            elif current_name and line.startswith("\t") and line.strip():
+                printers[current_name]["status_text"] = (
+                    f"{printers[current_name]['status_text']} — {line.strip()}"
+                ).strip(" —")
+
+    rc_a, out_a, _ = run_cmd(["lpstat", "-a"])
+    if rc_a == 0:
+        for line in out_a.splitlines():
+            m = re.match(r"^(\S+)\s+(not accepting|accepting)", line.strip(), re.IGNORECASE)
+            if m and m.group(1) in printers:
+                printers[m.group(1)]["accepting"] = m.group(2).lower() == "accepting"
+
+    for name, entry in printers.items():
+        rc_o, out_o, _ = run_cmd(["lpoptions", "-p", name])
+        if rc_o == 0:
+            opts = parse_lpoptions(out_o)
+            entry["shared"] = opts.get("printer-is-shared", "false").lower() == "true"
+            entry["default_media"] = opts.get("media") or opts.get("PageSize")
+        if not entry["default_media"]:
+            entry["default_media"] = read_ppd_default_media(name) or "Letter"
+
+    return [printers[k] for k in sorted(printers.keys())]
+
+
+def build_status() -> dict:
+    rc_r, out_r, _ = run_cmd(["lpstat", "-r"])
+    cups_online = rc_r == 0 and "scheduler is running" in out_r.lower()
+
+    avahi_online = os.path.exists(AVAHI_SOCKET)
+    if avahi_online:
+        rc_pg, _, _ = run_cmd(["pgrep", "-x", "avahi-daemon"])
+        if rc_pg != 0:
+            avahi_online = False
+
+    spool_jobs = list_spool_jobs()
+    spooler = read_spooler_status()
+    spooler["queued_count"] = len(spool_jobs)
+    if len(spool_jobs) == 0 and spooler.get("state") == "waiting_for_printer":
+        spooler["state"] = "idle"
+        spooler["current_job"] = None
+
+    printers = get_printers() if cups_online else []
+
+    return {
+        "services": {
+            "cupsd": {"online": cups_online},
+            "avahi": {"online": avahi_online},
+            "spooler": spooler,
+        },
+        "uptime_seconds": int(time.monotonic() - START_MONO),
+        "waiting_count": len(spool_jobs),
+        "printers": printers,
+    }
+
+
+def cancel_spool_job(raw_filename: str) -> tuple[bool, str, int]:
+    filename = unquote(raw_filename).strip()
+    if "/" in filename or "\\" in filename or ".." in filename or not SAFE_FILENAME_RE.match(filename):
+        return False, "Invalid spool filename", HTTPStatus.BAD_REQUEST
+
+    stem, _ = os.path.splitext(filename)
+    bin_path = os.path.join(SPOOL_DIR, f"{stem}.bin")
+    json_path = os.path.join(SPOOL_DIR, f"{stem}.json")
+
+    real_spool = os.path.realpath(SPOOL_DIR)
+    if os.path.dirname(os.path.realpath(bin_path)) != real_spool:
+        return False, "Invalid spool path", HTTPStatus.BAD_REQUEST
+
+    removed_any = False
+    for path in (bin_path, json_path):
+        try:
+            os.unlink(path)
+            removed_any = True
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return False, f"Failed to remove {os.path.basename(path)}: {exc}", HTTPStatus.INTERNAL_SERVER_ERROR
+
+    if not removed_any:
+        return False, "Spool job not found", HTTPStatus.NOT_FOUND
+    return True, f"Cancelled {stem}.bin", HTTPStatus.OK
+
+
+def clear_spool_jobs() -> tuple[bool, int, str]:
+    if not os.path.isdir(SPOOL_DIR):
+        return True, 0, "Spool is already empty"
+    cleared = 0
+    try:
+        for name in os.listdir(SPOOL_DIR):
+            if not (name.endswith(".bin") or name.endswith(".json")):
+                continue
+            path = os.path.join(SPOOL_DIR, name)
+            if os.path.isfile(path):
+                os.unlink(path)
+                if name.endswith(".bin"):
+                    cleared += 1
+    except OSError as exc:
+        return False, cleared, f"Failed to clear spool: {exc}"
+    return True, cleared, f"Cleared {cleared} queued job(s)"
+
+
+def validate_printer_name(raw_name: str) -> str | None:
+    name = unquote(raw_name).strip()
+    if not SAFE_PRINTER_RE.match(name):
+        return None
+    known = {p["name"] for p in get_printers()}
+    if name not in known:
+        return None
+    return name
+
+
+def print_test_page(raw_name: str) -> tuple[bool, str, int]:
+    name = validate_printer_name(raw_name)
+    if not name:
+        return False, "Unknown printer queue", HTTPStatus.NOT_FOUND
+
+    test_file = next((p for p in TESTPRINT_CANDIDATES if os.path.isfile(p)), None)
+    if not test_file:
+        return False, "CUPS test page file not found", HTTPStatus.INTERNAL_SERVER_ERROR
+
+    rc, out, err = run_cmd(["lp", "-d", name, "-t", "MT610 Test Page", test_file], timeout=15)
+    if rc != 0:
+        return False, (err or out or "lp command failed").strip(), HTTPStatus.INTERNAL_SERVER_ERROR
+    return True, (out.strip() or f"Submitted test page to {name}"), HTTPStatus.OK
+
+
+def toggle_printer(raw_name: str) -> tuple[bool, dict, int]:
+    name = validate_printer_name(raw_name)
+    if not name:
+        return False, {"error": "Unknown printer queue"}, HTTPStatus.NOT_FOUND
+
+    printers = {p["name"]: p for p in get_printers()}
+    current = printers.get(name, {})
+    if current.get("state") == "disabled":
+        rc1, _, err1 = run_cmd(["cupsaccept", name])
+        rc2, _, err2 = run_cmd(["cupsenable", name])
+        if rc1 != 0 or rc2 != 0:
+            return False, {"error": (err2 or err1 or "Failed to resume printer").strip()}, HTTPStatus.INTERNAL_SERVER_ERROR
+        return True, {"ok": True, "printer": name, "state": "idle", "message": f"Resumed {name}"}, HTTPStatus.OK
+
+    rc, _, err = run_cmd(["cupsdisable", "-r", "Paused from MT610 Dashboard", name])
+    if rc != 0:
+        return False, {"error": (err or "Failed to pause printer").strip()}, HTTPStatus.INTERNAL_SERVER_ERROR
+    return True, {"ok": True, "printer": name, "state": "disabled", "message": f"Paused {name}"}, HTTPStatus.OK
+
+
+INDEX_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MT610 Print Server</title>
+<style>
+  :root {
+    --bg: #f4f6f9;
+    --surface: #ffffff;
+    --surface-2: #f0f4f8;
+    --border: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --text: #0f172a;
+    --text-muted: #64748b;
+    --accent: #0284c7;
+    --accent-soft: rgba(2, 132, 199, 0.12);
+    --green: #16a34a;
+    --green-soft: rgba(22, 163, 74, 0.13);
+    --amber: #d97706;
+    --amber-soft: rgba(217, 119, 6, 0.14);
+    --red: #dc2626;
+    --red-soft: rgba(220, 38, 38, 0.13);
+    --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 4px 14px rgba(15, 23, 42, 0.04);
+    --radius: 14px;
+    --radius-sm: 10px;
+  }
+
+  [data-theme="dark"] {
+    --bg: #0f1419;
+    --surface: #171e27;
+    --surface-2: #1f2937;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --text: #e6edf3;
+    --text-muted: #8b9bb0;
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --green: #22c55e;
+    --green-soft: rgba(34, 197, 94, 0.15);
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.16);
+    --red: #f87171;
+    --red-soft: rgba(248, 113, 113, 0.15);
+    --shadow: 0 2px 10px rgba(0, 0, 0, 0.32);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, "Helvetica Neue", Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 24px 20px 44px;
+  }
+
+  /* Header */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 24px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .brand-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 12px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    display: grid;
+    place-items: center;
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 1.35rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .brand-sub {
+    font-size: 0.84rem;
+    color: var(--text-muted);
+  }
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  /* Status Pill */
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 13px;
+    border-radius: 999px;
+    font-size: 0.84rem;
+    font-weight: 600;
+    border: 1px solid transparent;
+  }
+  .pill .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: currentColor;
+    box-shadow: 0 0 8px currentColor;
+  }
+  .pill.online { background: var(--green-soft); color: var(--green); border-color: rgba(34, 197, 94, 0.25); }
+  .pill.waiting { background: var(--amber-soft); color: var(--amber); border-color: rgba(245, 158, 11, 0.28); }
+  .pill.printing { background: var(--accent-soft); color: var(--accent); border-color: rgba(56, 189, 248, 0.28); }
+  .pill.offline { background: var(--red-soft); color: var(--red); border-color: rgba(248, 113, 113, 0.28); }
+
+  .icon-btn {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .icon-btn:hover { border-color: var(--border-strong); background: var(--surface-2); }
+
+  /* Metric Cards */
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+    margin-bottom: 26px;
+  }
+  .metric {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    box-shadow: var(--shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .metric-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--text-muted);
+    font-size: 0.82rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .metric-val {
+    font-size: 1.65rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+  }
+  .metric-sub {
+    font-size: 0.82rem;
+    color: var(--text-muted);
+  }
+  .text-green { color: var(--green); }
+  .text-amber { color: var(--amber); }
+  .text-red { color: var(--red); }
+  .text-accent { color: var(--accent); }
+
+  /* Sections */
+  .section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
+    padding: 20px;
+    margin-bottom: 22px;
+  }
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .section-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0;
+    font-size: 1.05rem;
+    font-weight: 700;
+  }
+  .count-badge {
+    font-size: 0.78rem;
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text-muted);
+    border: 1px solid var(--border);
+  }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 8px 14px;
+    border-radius: var(--radius-sm);
+    font-size: 0.84rem;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+    cursor: pointer;
+    text-decoration: none;
+    transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+  }
+  .btn:hover:not(:disabled) { border-color: var(--border-strong); filter: brightness(1.04); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-primary {
+    background: var(--accent);
+    border-color: transparent;
+    color: #ffffff;
+  }
+  [data-theme="dark"] .btn-primary { color: #082032; }
+  .btn-danger {
+    background: var(--red-soft);
+    color: var(--red);
+    border-color: rgba(248, 113, 113, 0.25);
+  }
+  .btn-sm { padding: 6px 11px; font-size: 0.8rem; }
+
+  /* Printer Cards */
+  .printer-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 14px;
+  }
+  .printer-card {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .printer-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .printer-name {
+    font-size: 1rem;
+    font-weight: 700;
+    margin: 0 0 3px;
+  }
+  .printer-uri {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    word-break: break-all;
+  }
+  .badges { display: flex; gap: 6px; flex-wrap: wrap; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 600;
+  }
+  .badge.idle { background: var(--green-soft); color: var(--green); }
+  .badge.printing { background: var(--accent-soft); color: var(--accent); }
+  .badge.disabled { background: var(--amber-soft); color: var(--amber); }
+  .badge.shared { background: var(--accent-soft); color: var(--accent); }
+  .badge.unshared { background: var(--surface); color: var(--text-muted); border: 1px solid var(--border); }
+
+  .meta-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .chip {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 4px 9px;
+  }
+  .chip strong { color: var(--text); font-weight: 600; }
+
+  .printer-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: auto;
+    padding-top: 4px;
+  }
+
+  /* Spool Queue */
+  .spool-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    border-radius: var(--radius-sm);
+    background: var(--amber-soft);
+    color: var(--amber);
+    font-size: 0.84rem;
+    font-weight: 500;
+    margin-bottom: 14px;
+  }
+  .spool-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .spool-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 13px 15px;
+    border-radius: 12px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .spool-info { min-width: 0; flex: 1; }
+  .spool-title {
+    font-weight: 600;
+    font-size: 0.94rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .spool-meta {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+  }
+  .empty {
+    text-align: center;
+    padding: 30px 16px;
+    color: var(--text-muted);
+    border: 1px dashed var(--border-strong);
+    border-radius: 12px;
+    font-size: 0.9rem;
+  }
+  .empty strong { display: block; color: var(--text); margin-bottom: 4px; }
+
+  /* Quick Nav Grid (Matter Hub style) */
+  .nav-heading {
+    font-size: 0.82rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    margin: 4px 0 12px;
+  }
+  .nav-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 12px;
+  }
+  .nav-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 16px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow);
+    color: var(--text);
+    text-decoration: none;
+    cursor: pointer;
+    transition: transform 0.14s, border-color 0.15s, background 0.15s;
+  }
+  .nav-tile:hover {
+    transform: translateY(-2px);
+    border-color: var(--accent);
+    background: var(--surface-2);
+  }
+  .nav-tile-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 9px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    display: grid;
+    place-items: center;
+  }
+  .nav-tile-label { font-size: 0.88rem; font-weight: 700; }
+  .nav-tile-desc { font-size: 0.76rem; color: var(--text-muted); }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    padding: 11px 16px;
+    border-radius: 10px;
+    background: var(--text);
+    color: var(--bg);
+    font-size: 0.86rem;
+    font-weight: 600;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+    opacity: 0;
+    transform: translateY(10px);
+    pointer-events: none;
+    transition: opacity 0.2s, transform 0.2s;
+    z-index: 100;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .toast.error { background: var(--red); color: #fff; }
+
+  @media (max-width: 900px) {
+    .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .nav-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 540px) {
+    .metrics { grid-template-columns: 1fr; }
+    .nav-grid { grid-template-columns: 1fr; }
+    .wrap { padding: 16px 14px 36px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap" id="top">
+  <!-- Header -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon" aria-hidden="true">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="6 9 6 2 18 2 18 9"></polyline>
+          <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path>
+          <rect x="6" y="14" width="12" height="8"></rect>
+        </svg>
+      </div>
+      <div>
+        <h1>MT610 Print Server</h1>
+        <div class="brand-sub" id="brandSub">CUPS + AirPrint · Decoupled Bluetooth Spooler</div>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <span class="pill online" id="globalPill"><span class="dot"></span><span id="globalPillText">Connecting...</span></span>
+      <button class="icon-btn" id="refreshBtn" title="Refresh now" aria-label="Refresh">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="23 4 23 10 17 10"></polyline>
+          <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+        </svg>
+      </button>
+      <button class="icon-btn" id="themeBtn" title="Toggle dark/light theme" aria-label="Toggle theme">
+        <svg id="themeIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="5"></circle>
+          <line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line>
+          <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line>
+          <line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line>
+          <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- 4 Summary Metric Cards -->
+  <section class="metrics" aria-label="Server summary">
+    <div class="metric">
+      <div class="metric-top"><span>Printers</span></div>
+      <div class="metric-val" id="mPrinters">—</div>
+      <div class="metric-sub" id="mPrintersSub">Loading queues...</div>
+    </div>
+    <div class="metric">
+      <div class="metric-top"><span>Waiting in Spool</span></div>
+      <div class="metric-val" id="mSpool">—</div>
+      <div class="metric-sub" id="mSpoolSub">Checking /data/spool...</div>
+    </div>
+    <div class="metric">
+      <div class="metric-top"><span>AirPrint / Avahi</span></div>
+      <div class="metric-val" id="mAvahi">—</div>
+      <div class="metric-sub" id="mAvahiSub">mDNS discovery</div>
+    </div>
+    <div class="metric">
+      <div class="metric-top"><span>CUPS Server</span></div>
+      <div class="metric-val" id="mCups">—</div>
+      <div class="metric-sub" id="mCupsSub">Uptime —</div>
+    </div>
+  </section>
+
+  <!-- Printers Section -->
+  <section class="section" id="printers">
+    <div class="section-head">
+      <h2 class="section-title">Printers <span class="count-badge" id="printerCountBadge">0</span></h2>
+      <div class="actions">
+        <button class="btn btn-primary" id="topTestPrintBtn" disabled>Test Print</button>
+        <button class="btn btn-danger" id="topClearSpoolBtn" disabled>Clear Spool</button>
+        <a class="btn" id="openCupsBtn" target="_blank" rel="noopener noreferrer">Open Raw CUPS :631</a>
+      </div>
+    </div>
+    <div id="printerContainer" class="printer-grid"></div>
+  </section>
+
+  <!-- Spool Queue Section -->
+  <section class="section" id="spool">
+    <div class="section-head">
+      <h2 class="section-title">Spool Queue <span class="count-badge" id="spoolCountBadge">0</span></h2>
+      <div class="actions">
+        <span class="brand-sub" id="lastPrintedText"></span>
+        <button class="btn btn-sm btn-danger" id="clearSpoolBtn" disabled>Clear All</button>
+      </div>
+    </div>
+    <div id="spoolBanner" class="spool-banner" style="display:none;"></div>
+    <div id="spoolContainer"></div>
+  </section>
+
+  <!-- Quick Navigation Grid -->
+  <div class="nav-heading">Quick Navigation</div>
+  <nav class="nav-grid" aria-label="Quick navigation">
+    <a class="nav-tile" href="#top" id="navDashboard">
+      <span class="nav-tile-icon">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
+      </span>
+      <span class="nav-tile-label">Dashboard</span>
+      <span class="nav-tile-desc">Overview & live metrics</span>
+    </a>
+    <a class="nav-tile" href="#spool">
+      <span class="nav-tile-icon">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
+      </span>
+      <span class="nav-tile-label">Spool Queue</span>
+      <span class="nav-tile-desc">Waiting MT610 jobs</span>
+    </a>
+    <a class="nav-tile" href="#printers">
+      <span class="nav-tile-icon">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
+      </span>
+      <span class="nav-tile-label">Printers</span>
+      <span class="nav-tile-desc">Manage CUPS queues</span>
+    </a>
+    <a class="nav-tile" id="navCupsAdmin" target="_blank" rel="noopener noreferrer">
+      <span class="nav-tile-icon">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"></path></svg>
+      </span>
+      <span class="nav-tile-label">Raw CUPS Admin</span>
+      <span class="nav-tile-desc">Port 631 web console</span>
+    </a>
+    <a class="nav-tile" href="https://github.com/urielmlopez/cups-addon-mt610" target="_blank" rel="noopener noreferrer">
+      <span class="nav-tile-icon">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+      </span>
+      <span class="nav-tile-label">GitHub / Docs</span>
+      <span class="nav-tile-desc">Setup & changelog</span>
+    </a>
+  </nav>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  const host = window.location.hostname || "homeassistant.local";
+  document.getElementById("openCupsBtn").href = `http://${host}:631/`;
+  document.getElementById("navCupsAdmin").href = `http://${host}:631/admin`;
+
+  // Theme handling
+  const rootEl = document.documentElement;
+  const savedTheme = localStorage.getItem("mt610-theme");
+  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  function setTheme(theme) {
+    rootEl.setAttribute("data-theme", theme);
+    localStorage.setItem("mt610-theme", theme);
+  }
+  setTheme(savedTheme || (prefersDark ? "dark" : "light"));
+  document.getElementById("themeBtn").addEventListener("click", () => {
+    setTheme(rootEl.getAttribute("data-theme") === "dark" ? "light" : "dark");
+  });
+
+  // Toast helper
+  let toastTimer = null;
+  function showToast(msg, isError = false) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.className = "toast show" + (isError ? " error" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 3200);
+  }
+
+  function esc(str) {
+    return String(str ?? "").replace(/[&<>"']/g, c => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+    ));
+  }
+
+  function fmtBytes(n) {
+    const b = Number(n) || 0;
+    if (b < 1024) return `${b} B`;
+    if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function fmtUptime(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m`;
+    return `${m}m ${s % 60}s`;
+  }
+
+  function fmtRelTime(iso) {
+    if (!iso) return "just now";
+    const diff = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
+    if (Number.isNaN(diff)) return iso;
+    if (diff < 60) return `${diff}s ago`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    return `${Math.floor(diff / 86400)}d ago`;
+  }
+
+  let latestPrinters = [];
+
+  async function apiFetch(relPath, options = {}) {
+    const res = await fetch(`./${relPath}`, {
+      headers: { "Accept": "application/json" },
+      ...options,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || data.message || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  function renderStatus(status) {
+    const cupsOn = !!status.services?.cupsd?.online;
+    const avahiOn = !!status.services?.avahi?.online;
+    const spooler = status.services?.spooler || {};
+    const printers = status.printers || [];
+    latestPrinters = printers;
+
+    const sharedCount = printers.filter(p => p.shared).length;
+    const waiting = Number(status.waiting_count || 0);
+
+    // Top status pill
+    const pill = document.getElementById("globalPill");
+    const pillText = document.getElementById("globalPillText");
+    if (!cupsOn) {
+      pill.className = "pill offline";
+      pillText.textContent = "CUPS Offline";
+    } else if (spooler.state === "printing") {
+      pill.className = "pill printing";
+      pillText.textContent = "Printing";
+    } else if (spooler.state === "waiting_for_printer" || waiting > 0) {
+      pill.className = "pill waiting";
+      pillText.textContent = "Waiting for Printer";
+    } else {
+      pill.className = "pill online";
+      pillText.textContent = "Online";
+    }
+
+    // Metrics
+    document.getElementById("mPrinters").textContent = String(printers.length);
+    document.getElementById("mPrintersSub").textContent =
+      printers.length ? `${sharedCount} shared via AirPrint` : "No queues configured";
+
+    const mSpool = document.getElementById("mSpool");
+    mSpool.textContent = String(waiting);
+    mSpool.className = "metric-val" + (waiting > 0 ? " text-amber" : "");
+    document.getElementById("mSpoolSub").textContent =
+      spooler.state === "printing" ? "Streaming over Bluetooth..."
+      : waiting > 0 ? "Waiting for MT610 power-on"
+      : "Idle · Zero BT traffic";
+
+    const mAvahi = document.getElementById("mAvahi");
+    mAvahi.textContent = avahiOn ? "Online" : "Offline";
+    mAvahi.className = "metric-val " + (avahiOn ? "text-green" : "text-red");
+    document.getElementById("mAvahiSub").textContent = avahiOn ? "Bonjour / AirPrint active" : "Daemon not running";
+
+    const mCups = document.getElementById("mCups");
+    mCups.textContent = cupsOn ? "Online" : "Offline";
+    mCups.className = "metric-val " + (cupsOn ? "text-green" : "text-red");
+    document.getElementById("mCupsSub").textContent = `Uptime ${fmtUptime(status.uptime_seconds)}`;
+
+    // Printers section
+    document.getElementById("printerCountBadge").textContent = String(printers.length);
+    document.getElementById("topTestPrintBtn").disabled = printers.length === 0;
+    document.getElementById("topClearSpoolBtn").disabled = waiting === 0;
+    document.getElementById("clearSpoolBtn").disabled = waiting === 0;
+
+    const lastPrintedEl = document.getElementById("lastPrintedText");
+    lastPrintedEl.textContent = spooler.last_printed_at
+      ? `Last printed ${fmtRelTime(spooler.last_printed_at)}`
+      : "";
+
+    const banner = document.getElementById("spoolBanner");
+    if (waiting > 0 && spooler.last_error) {
+      banner.style.display = "flex";
+      banner.innerHTML = `<span>Waiting for MT610 (${esc(spooler.bluetooth_mac || "Bluetooth")}): ${esc(spooler.last_error)}</span><span>Retrying every 15s</span>`;
+    } else {
+      banner.style.display = "none";
+    }
+
+    const pContainer = document.getElementById("printerContainer");
+    if (!printers.length) {
+      pContainer.innerHTML = `<div class="empty" style="grid-column:1/-1;"><strong>No CUPS printers configured yet</strong>Open Raw CUPS :631 to add your iDPRT MT610 Bluetooth or USB queue.</div>`;
+      return;
+    }
+
+    pContainer.innerHTML = printers.map(p => {
+      const stateCls = p.state === "disabled" ? "disabled" : (p.state === "printing" ? "printing" : "idle");
+      const stateLabel = p.state === "disabled" ? "Paused" : (p.state === "printing" ? "Printing" : "Idle");
+      const toggleLabel = p.state === "disabled" ? "Resume" : "Pause";
+      return `
+        <div class="printer-card">
+          <div class="printer-top">
+            <div>
+              <h3 class="printer-name">${esc(p.name)}</h3>
+              <div class="printer-uri">${esc(p.uri)}</div>
+            </div>
+            <div class="badges">
+              <span class="badge ${stateCls}">${stateLabel}</span>
+              <span class="badge ${p.shared ? "shared" : "unshared"}">${p.shared ? "AirPrint" : "Local"}</span>
+            </div>
+          </div>
+          <div class="meta-row">
+            <span class="chip">Paper: <strong>${esc(p.default_media || "Letter")}</strong></span>
+            ${p.bluetooth_mac ? `<span class="chip">BT MAC: <strong>${esc(p.bluetooth_mac)}</strong></span>` : ""}
+            <span class="chip">Queue: <strong>${p.accepting ? "Accepting" : "Rejecting"}</strong></span>
+          </div>
+          <div class="printer-actions">
+            <button class="btn btn-sm btn-primary" data-action="test" data-printer="${esc(p.name)}">Print Test Page</button>
+            <button class="btn btn-sm" data-action="toggle" data-printer="${esc(p.name)}">${toggleLabel}</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
+
+  function renderSpool(data) {
+    const jobs = data.jobs || [];
+    document.getElementById("spoolCountBadge").textContent = String(jobs.length);
+    const sContainer = document.getElementById("spoolContainer");
+    if (!jobs.length) {
+      sContainer.innerHTML = `<div class="empty"><strong>Spool is empty</strong>Bluetooth radio is idle. Print from AirPrint anytime — jobs will queue here if the MT610 is powered off.</div>`;
+      return;
+    }
+
+    sContainer.innerHTML = `<div class="spool-list">${jobs.map(j => `
+      <div class="spool-item">
+        <div class="spool-info">
+          <div class="spool-title">${esc(j.title)}</div>
+          <div class="spool-meta">
+            <span>Job #${esc(j.job_id)}</span>
+            <span>User: ${esc(j.user)}</span>
+            <span>Size: ${fmtBytes(j.size_bytes)}</span>
+            <span>Queued ${fmtRelTime(j.created_at)}</span>
+          </div>
+        </div>
+        <button class="btn btn-sm btn-danger" data-action="cancel" data-file="${esc(j.filename)}">Cancel</button>
+      </div>
+    `).join("")}</div>`;
+  }
+
+  async function refreshAll() {
+    try {
+      const [status, spool] = await Promise.all([
+        apiFetch("api/status"),
+        apiFetch("api/spool"),
+      ]);
+      renderStatus(status);
+      renderSpool(spool);
+    } catch (err) {
+      const pill = document.getElementById("globalPill");
+      pill.className = "pill offline";
+      document.getElementById("globalPillText").textContent = "Disconnected";
+    }
+  }
+
+  document.getElementById("refreshBtn").addEventListener("click", () => {
+    refreshAll();
+    showToast("Refreshed");
+  });
+
+  document.getElementById("navDashboard").addEventListener("click", () => refreshAll());
+
+  document.getElementById("topTestPrintBtn").addEventListener("click", async () => {
+    const target = latestPrinters.find(p => p.bluetooth_mac) || latestPrinters[0];
+    if (!target) return;
+    try {
+      const res = await apiFetch(`api/printers/${encodeURIComponent(target.name)}/test`, { method: "POST" });
+      showToast(res.message || `Test page sent to ${target.name}`);
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  async function handleClearSpool() {
+    try {
+      const res = await apiFetch("api/spool/clear", { method: "POST" });
+      showToast(res.message || "Spool cleared");
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+  document.getElementById("topClearSpoolBtn").addEventListener("click", handleClearSpool);
+  document.getElementById("clearSpoolBtn").addEventListener("click", handleClearSpool);
+
+  document.getElementById("printerContainer").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button[data-action]");
+    if (!btn) return;
+    const action = btn.dataset.action;
+    const printer = btn.dataset.printer;
+    btn.disabled = true;
+    try {
+      if (action === "test") {
+        const res = await apiFetch(`api/printers/${encodeURIComponent(printer)}/test`, { method: "POST" });
+        showToast(res.message || `Test page sent to ${printer}`);
+      } else if (action === "toggle") {
+        const res = await apiFetch(`api/printers/${encodeURIComponent(printer)}/toggle`, { method: "POST" });
+        showToast(res.message || `Updated ${printer}`);
+      }
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("spoolContainer").addEventListener("click", async (ev) => {
+    const btn = ev.target.closest("button[data-action='cancel']");
+    if (!btn) return;
+    const file = btn.dataset.file;
+    btn.disabled = true;
+    try {
+      const res = await apiFetch(`api/spool/${encodeURIComponent(file)}/cancel`, { method: "POST" });
+      showToast(res.message || `Cancelled ${file}`);
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  refreshAll();
+  setInterval(refreshAll, 5000);
+})();
+</script>
+</body>
+</html>
+"""
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        # Keep container logs clean; only log errors explicitly.
+        pass
+
+    def _send_bytes(self, body: bytes, content_type: str, status: int = HTTPStatus.OK) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, payload: dict, status: int = HTTPStatus.OK) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self._send_bytes(body, "application/json; charset=utf-8", status)
+
+    def _drain_body(self) -> None:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > 0:
+            self.rfile.read(min(length, 65536))
+
+    def _normalized_path(self) -> str:
+        path = urlparse(self.path).path or "/"
+        # Support direct calls and any prefix forwarding
+        return path
+
+    def do_GET(self) -> None:
+        path = self._normalized_path()
+        if path in ("/", "/index.html"):
+            self._send_bytes(INDEX_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if path == "/api/status":
+            self._send_json(build_status())
+            return
+        if path == "/api/spool":
+            self._send_json({"jobs": list_spool_jobs()})
+            return
+        self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+    def do_POST(self) -> None:
+        self._drain_body()
+        path = self._normalized_path()
+
+        if path == "/api/spool/clear":
+            ok, cleared, msg = clear_spool_jobs()
+            status = HTTPStatus.OK if ok else HTTPStatus.INTERNAL_SERVER_ERROR
+            self._send_json({"ok": ok, "cleared": cleared, "message": msg}, status)
+            return
+
+        m_cancel = re.match(r"^/api/spool/([^/]+)/cancel$", path)
+        if m_cancel:
+            ok, msg, status = cancel_spool_job(m_cancel.group(1))
+            self._send_json({"ok": ok, "message": msg} if ok else {"error": msg}, status)
+            return
+
+        m_test = re.match(r"^/api/printers/([^/]+)/test$", path)
+        if m_test:
+            ok, msg, status = print_test_page(m_test.group(1))
+            self._send_json({"ok": ok, "message": msg} if ok else {"error": msg}, status)
+            return
+
+        m_toggle = re.match(r"^/api/printers/([^/]+)/toggle$", path)
+        if m_toggle:
+            ok, payload, status = toggle_printer(m_toggle.group(1))
+            self._send_json(payload, status)
+            return
+
+        self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
+
+
+def main() -> int:
+    server = ThreadingHTTPServer((LISTEN_HOST, LISTEN_PORT), DashboardHandler)
+
+    def _shutdown(signum, _frame):
+        log(f"Received signal {signum}; shutting down dashboard.")
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    log(f"Serving MT610 Ingress dashboard on http://{LISTEN_HOST}:{LISTEN_PORT}/")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

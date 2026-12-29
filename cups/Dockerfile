@@ -93,13 +93,15 @@ RUN \
         /etc/cont-init.d/01-bluetooth.sh \
         /etc/cont-init.d/cups.sh \
         /etc/avahi/avahi-daemon.conf \
-        /usr/lib/cups/backend/mt610bt && \
-    chmod 755 /etc/cont-init.d/01-bluetooth.sh /etc/cont-init.d/cups.sh && \
+        /usr/lib/cups/backend/mt610bt \
+        /usr/local/bin/mt610-spooler.py \
+        /usr/local/bin/cups-dashboard.py && \
+    chmod 755 /etc/cont-init.d/01-bluetooth.sh /etc/cont-init.d/cups.sh /usr/local/bin/mt610-spooler.py /usr/local/bin/cups-dashboard.py && \
     chown root:root /usr/lib/cups/backend/mt610bt && \
     chmod 700 /usr/lib/cups/backend/mt610bt
 
-# Expose CUPS web interface port
-EXPOSE 631
+# Expose CUPS web interface and Ingress dashboard ports
+EXPOSE 631 8099
 
 HEALTHCHECK \
     CMD lpstat -r || exit 1

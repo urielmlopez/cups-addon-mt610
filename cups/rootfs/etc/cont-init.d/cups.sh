@@ -481,5 +481,20 @@ fi
     fi
 ) &
 
+# Ensure Bluetooth spool directory exists and start background spooler worker
+# whenever bluetooth_mac is configured.
+BT_MAC=$(jq -r '.bluetooth_mac // empty' /data/options.json 2>/dev/null || true)
+if [ -n "$BT_MAC" ] && [ -x /usr/local/bin/mt610-spooler.py ]; then
+    mkdir -p /data/spool
+    echo "Starting Bluetooth spooler worker for ${BT_MAC}..."
+    /usr/local/bin/mt610-spooler.py &
+fi
+
+# Start Home Assistant Ingress dashboard on port 8099
+if [ -x /usr/local/bin/cups-dashboard.py ]; then
+    echo "Starting MT610 Ingress dashboard on port 8099..."
+    /usr/local/bin/cups-dashboard.py &
+fi
+
 # Start CUPS service
 /usr/sbin/cupsd -f
