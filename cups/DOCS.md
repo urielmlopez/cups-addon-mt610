@@ -36,9 +36,14 @@ On `aarch64` (Raspberry Pi 4 / Home Assistant OS), the vendor's `x86_64` `raster
 4. Give the queue a name (e.g. `MT610_BT`), enable **Share This Printer**, and select the pre-installed **iDPRT MT610** PPD/driver.
 5. Complete the wizard.
 
-### Automatic Waiting When Powered Off
+### Automatic AirPrint Hide & Offline Handling
 
-If you print while the MT610 is powered off or out of range, the `mt610bt` backend logs `STATE: +connecting-to-device` and exits with `CUPS_BACKEND_RETRY_CURRENT` (`7`). Because the managed `cupsd.conf` sets `JobRetryLimit 0` and `JobRetryInterval 15`, CUPS keeps the job at the front of the queue and retries every 15 seconds until the printer turns on and receives the print data.
+When `bluetooth_mac` is configured, a lightweight background monitor (`/usr/local/bin/mt610-bt-monitor.py`) checks every 15 seconds whether the printer is powered on and reachable (skipping probes while a print job holds `/run/mt610bt.lock`):
+
+- **Online**: On the first successful probe, enables AirPrint sharing (`printer-is-shared=true`), accepts jobs, and enables all `mt610bt://` queues.
+- **Offline**: After 2 consecutive failed probes (~30 seconds debounce), disables AirPrint sharing (`printer-is-shared=false`) so the printer disappears from AirPrint/Avahi discovery and disables the queue with the reason `"Printer is powered off / disconnected"`.
+
+The managed `cupsd.conf` sets `JobRetryLimit 1` and `JobRetryInterval 15`, so if the printer powers off mid-job it stops retrying instead of looping indefinitely.
 
 ## Persistence
 

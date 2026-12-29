@@ -110,7 +110,7 @@ Browsing Yes
 BrowseLocalProtocols dnssd
 DefaultShared Yes
 PreserveJobHistory No
-JobRetryLimit 0
+JobRetryLimit 1
 JobRetryInterval 15
 
 # @LOCAL plus explicit v6 prefixes: Port 631 listens on IPv6 and Apple
@@ -266,9 +266,11 @@ else
     rm -f "$CUPSD_CONF.legacy"
 fi
 
-# Remove deprecated/unsupported JobSheets directive from any persisted cupsd.conf
+# Remove deprecated/unsupported JobSheets directive and stop endless retries
+# from any persisted cupsd.conf
 if [ -f "$CUPSD_CONF" ]; then
     sed -i '/^[[:space:]]*JobSheets\([[:space:]]\|$\)/d' "$CUPSD_CONF"
+    sed -i -E 's/^([[:space:]]*JobRetryLimit[[:space:]]+)0([[:space:]]|$)/\11\2/' "$CUPSD_CONF"
 fi
 
 # ─────────────────────────────────────────────────────────────
@@ -435,6 +437,13 @@ for _ in $(seq 1 25); do
     [ -S /run/avahi-daemon/socket ] && break
     sleep 0.2
 done
+
+# Start lightweight Bluetooth presence monitor in the background if configured
+BT_MAC=$(jq -r '.bluetooth_mac // empty' /data/options.json 2>/dev/null || true)
+if [ -n "$BT_MAC" ] && [ -x /usr/local/bin/mt610-bt-monitor.py ]; then
+    echo "Starting Bluetooth presence monitor for ${BT_MAC}..."
+    /usr/local/bin/mt610-bt-monitor.py &
+fi
 
 # Start CUPS service
 /usr/sbin/cupsd -f
