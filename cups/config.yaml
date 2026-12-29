@@ -1,5 +1,5 @@
 ---
-version: 1.5.8
+version: 1.6.0
 slug: cups_mt610
 name: "CUPS Print Server (MT610)"
 description: "CUPS + AirPrint print server with iDPRT MT610 USB & Bluetooth driver (Debian/QEMU)"
@@ -11,6 +11,10 @@ hassio_api: true
 host_network: true
 host_dbus: true
 usb: true
+ingress: true
+ingress_port: 8099
+panel_icon: "mdi:printer"
+panel_title: "MT610 Print Server"
 webui: "http://[HOST]:[PORT:631]"
 map:
   - app_config:rw

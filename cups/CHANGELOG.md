@@ -1,5 +1,45 @@
 # Changelog
 
+## [1.6.0] — 2026-12-29
+
+- Add a modern Home Assistant Ingress dashboard (`MT610 Print Server`, port
+  `8099`, `mdi:printer` sidebar panel) inspired by Home-Assistant-Matter-Hub:
+  - Implemented `/usr/local/bin/cups-dashboard.py` (Python 3 stdlib
+    `ThreadingHTTPServer`) with Ingress-safe relative `./api/...` endpoints
+    (`GET api/status`, `GET api/spool`, `POST api/spool/<filename>/cancel`,
+    `POST api/spool/clear`, `POST api/printers/<name>/test`,
+    `POST api/printers/<name>/toggle`).
+  - Serves a responsive single-file dark/light UI with live status pill, 4
+    metric cards (Printers, Waiting in Spool, AirPrint/Avahi, CUPS Server),
+    printer action cards, live spool queue with one-click cancel/clear, and a
+    bottom quick-navigation grid.
+- Add minimal UI metadata hooks to the `1.5.9` decoupled Bluetooth spooler
+  (without changing core printing logic):
+  - `mt610bt` writes a matching JSON sidecar (`/data/spool/<unix_ms>_job<id>.json`)
+    containing `job_id`, `user`, `title`, `size_bytes`, and `created_at`.
+  - `mt610-spooler.py` atomically writes live state to
+    `/run/mt610-spooler-status.json` and deletes the `.json` sidecar alongside
+    the `.bin` file on completion.
+- Document the sidebar Ingress dashboard in `cups/DOCS.md`.
+
+## [1.5.9] — 2026-12-29
+
+- Switch Bluetooth printing to a decoupled spooler architecture so AirPrint
+  completes immediately, CUPS never pauses/retries, and jobs wait cleanly for
+  the MT610 with zero idle Bluetooth traffic:
+  - Convert `/usr/lib/cups/backend/mt610bt` into a pure spool-writer: reads
+    filtered raster data once (never loops over `copies`), writes atomically to
+    `/data/spool/<unix_ms>_job<job_id>.bin` via `.tmp` + `os.rename()`, logs a
+    `WARNING:` with `job_id` and `bytes_spooled`, and exits `0` with no
+    Bluetooth sockets.
+  - Add `/usr/local/bin/mt610-spooler.py` background worker (launched from
+    `cups.sh` when `bluetooth_mac` is configured): idles every 2s with zero
+    Bluetooth calls when empty; delivers `.bin` files FIFO over RFCOMM channel 1
+    (6s connect timeout, 15s offline retry logging once per cycle, 0.5s flush,
+    clean socket close); deletes the `.bin` file immediately once
+    `bytes_sent > 0` to prevent duplicate printing; pauses 2s between jobs.
+- Update `cups/DOCS.md` to document the decoupled spooler workflow.
+
 ## [1.5.8] — 2026-12-29
 
 - Eliminate duplicate Bluetooth prints and retry loops in
