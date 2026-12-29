@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.5.3] — 2026-12-29
+
+- Add lightweight Bluetooth presence monitor (`/usr/local/bin/mt610-bt-monitor.py`)
+  that polls the configured `bluetooth_mac` every 15s (using BlueZ connection
+  state + unprivileged L2CAP SDP probe with `sdptool` fallback, skipping while
+  `/run/mt610bt.lock` is held) and automatically hides `mt610bt://` queues from
+  AirPrint (`printer-is-shared=false` + `cupsdisable`) after 2 consecutive
+  failed probes, restoring them immediately when the printer powers back on.
+- Stop endless job retries: change `JobRetryLimit 0` to `JobRetryLimit 1` in
+  `cups.sh` (and migrate existing persisted `/config/cupsd.conf` files).
+- Write `/run/mt610bt.lock` in `/usr/lib/cups/backend/mt610bt` while
+  connecting/streaming so the presence monitor pauses during active prints, and
+  remove the retry backoff sleep so offline jobs exit promptly.
+- Document auto-hide AirPrint offline behavior in `cups/DOCS.md`.
+
 ## [1.5.2] — 2026-12-29
 
 - Fix `avahi-daemon` startup on the private container D-Bus for AirPrint:

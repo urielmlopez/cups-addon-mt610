@@ -33,9 +33,9 @@ CHUNK_SIZE = 4096
 CONNECT_TIMEOUT_S = 10
 SEND_TIMEOUT_S = 60
 SDP_TIMEOUT_S = 8
-RETRY_BACKOFF_S = 5
 SPOOLED_MAX_BYTES = 4 * 1024 * 1024
 OPTIONS_PATH = "/data/options.json"
+LOCKFILE_PATH = "/run/mt610bt.lock"
 
 MAC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
 CHANNEL_RE = re.compile(r"Channel:\s*(\d+)", re.IGNORECASE)
@@ -177,6 +177,27 @@ def stream_job_data(sock: socket.socket, data_file, total_bytes: int, copies: in
     return sent_total
 
 
+def _acquire_lockfile() -> bool:
+    try:
+        os.makedirs(os.path.dirname(LOCKFILE_PATH), exist_ok=True)
+        with open(LOCKFILE_PATH, "w", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()}\n")
+        return True
+    except OSError as exc:
+        log(f"WARNING: Could not write lockfile {LOCKFILE_PATH}: {exc}")
+        return False
+
+
+def _release_lockfile() -> None:
+    try:
+        with open(LOCKFILE_PATH, "r", encoding="utf-8") as fh:
+            owner = fh.read().strip()
+        if owner == str(os.getpid()):
+            os.unlink(LOCKFILE_PATH)
+    except OSError:
+        pass
+
+
 def main() -> int:
     if len(sys.argv) == 1:
         return discovery()
@@ -239,55 +260,58 @@ def main() -> int:
             log("INFO: Empty print job (0 bytes); nothing to send.")
             return CUPS_BACKEND_OK
 
-        channel = explicit_channel if explicit_channel is not None else lookup_rfcomm_channel(mac)
-
-        log("STATE: +connecting-to-device")
-        log("INFO: Connecting to iDPRT MT610 over Bluetooth...")
-
-        sock = None
+        lock_held = _acquire_lockfile()
         try:
-            sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
-            sock.settimeout(CONNECT_TIMEOUT_S)
-            sock.connect((mac, channel))
-        except (OSError, TimeoutError) as exc:
-            if sock is not None:
+            channel = explicit_channel if explicit_channel is not None else lookup_rfcomm_channel(mac)
+
+            log("STATE: +connecting-to-device")
+            log("INFO: Connecting to iDPRT MT610 over Bluetooth...")
+
+            sock = None
+            try:
+                sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+                sock.settimeout(CONNECT_TIMEOUT_S)
+                sock.connect((mac, channel))
+            except (OSError, TimeoutError) as exc:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                log("STATE: +offline-report")
+                log(f"INFO: Printer is powered off or not connected; aborting job attempt. ({exc})")
+                return CUPS_BACKEND_RETRY_CURRENT
+
+            try:
+                log("STATE: -connecting-to-device,-offline-report")
+                log("INFO: Connected to iDPRT MT610; sending print job...")
+                sock.settimeout(SEND_TIMEOUT_S)
+                sent_total = stream_job_data(sock, data_file, total_bytes, copies)
+                if sent_total < 0:
+                    return CUPS_BACKEND_OK
+
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                # Allow the printer to receive the final RFCOMM frame before closing
+                time.sleep(0.5)
+            except (OSError, TimeoutError) as exc:
+                log("STATE: +offline-report,+connecting-to-device")
+                log(f"WARNING: Lost Bluetooth connection to {mac} ({exc}); will retry once.")
+                return CUPS_BACKEND_RETRY_CURRENT
+            finally:
                 try:
                     sock.close()
                 except OSError:
                     pass
-            log("STATE: +offline-report")
-            log(f"INFO: Printer is powered off or not connected; waiting to retry... ({exc})")
-            _stop_event.wait(RETRY_BACKOFF_S)
-            return CUPS_BACKEND_RETRY_CURRENT
 
-        try:
             log("STATE: -connecting-to-device,-offline-report")
-            log("INFO: Connected to iDPRT MT610; sending print job...")
-            sock.settimeout(SEND_TIMEOUT_S)
-            sent_total = stream_job_data(sock, data_file, total_bytes, copies)
-            if sent_total < 0:
-                return CUPS_BACKEND_OK
-
-            try:
-                sock.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
-            # Allow the printer to receive the final RFCOMM frame before closing
-            time.sleep(0.5)
-        except (OSError, TimeoutError) as exc:
-            log("STATE: +offline-report,+connecting-to-device")
-            log(f"WARNING: Lost Bluetooth connection to {mac} ({exc}); will retry job.")
-            _stop_event.wait(RETRY_BACKOFF_S)
-            return CUPS_BACKEND_RETRY_CURRENT
+            log("INFO: Print job sent cleanly.")
+            return CUPS_BACKEND_OK
         finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
-
-        log("STATE: -connecting-to-device,-offline-report")
-        log("INFO: Print job sent cleanly.")
-        return CUPS_BACKEND_OK
+            if lock_held:
+                _release_lockfile()
     finally:
         if owns_file:
             data_file.close()
