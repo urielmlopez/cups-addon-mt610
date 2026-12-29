@@ -173,6 +173,7 @@ ${AUTH_LOCATION}
   SubscriptionPrivateValues none
 
   <Limit Create-Job Print-Job Print-URI Validate-Job>
+    AuthType None
     Order allow,deny
     Allow localhost
     Allow @LOCAL
