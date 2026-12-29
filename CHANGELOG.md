@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.5.5] — 2026-12-29
+
+- Fix Bluetooth presence detection in `mt610-bt-monitor.py`: replace
+  BlueZ/L2CAP/`sdptool` probing with a direct Python `socket.AF_BLUETOOTH`
+  (`BTPROTO_RFCOMM`) connect check to channel `1` (3s timeout, closed
+  immediately on success) and log the exact failure reason on the first failed
+  probe.
+- Fix AirPrint `client-error-not-authorized` on `Create-Job`: add explicit
+  `AuthType None` to `<Limit Create-Job Print-Job Print-URI Validate-Job>` in
+  `<Policy default>` while keeping `DefaultAuthType Basic` and
+  `DefaultEncryption Never` for CUPS web admin actions.
+
 ## [1.5.4] — 2026-12-29
 
 - Reject new jobs while the Bluetooth printer is offline: `mt610-bt-monitor.py`

@@ -15,7 +15,6 @@ enable/disable state on all mt610bt:// CUPS queues:
     cupsdisable -r "Printer is powered off / disconnected" <queue>
 """
 
-import errno
 import json
 import os
 import re
@@ -28,13 +27,11 @@ import time
 
 OPTIONS_PATH = "/data/options.json"
 LOCKFILE_PATH = "/run/mt610bt.lock"
-HOST_DBUS_SOCKET = "/run/dbus/system_bus_socket"
 
 POLL_INTERVAL_S = 15
 OFFLINE_DEBOUNCE_FAILS = 2
 PROBE_TIMEOUT_S = 3
-SDP_TIMEOUT_S = 4
-SDP_PSM = 1  # L2CAP PSM 0x0001 (SDP) — no CAP_NET_RAW or SPP channel needed
+RFCOMM_CHANNEL = 1
 
 MAC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
 LPSTAT_DEVICE_RE = re.compile(r"^device for\s+(\S+):\s+(mt610bt://\S+)\s*$", re.IGNORECASE)
@@ -151,71 +148,28 @@ def get_mt610bt_queues() -> list[str]:
     return sorted(set(queues))
 
 
-def is_bluez_connected(mac: str) -> bool:
-    """Fast local BlueZ cache check — avoids RF traffic if already connected."""
-    if not os.path.exists(HOST_DBUS_SOCKET):
-        return False
-    env = os.environ.copy()
-    env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
-    try:
-        res = subprocess.run(
-            ["bluetoothctl", "info", mac],
-            capture_output=True,
-            text=True,
-            timeout=PROBE_TIMEOUT_S,
-            env=env,
-            check=False,
-        )
-        return bool(re.search(r"Connected:\s*yes", res.stdout or "", re.IGNORECASE))
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return False
+def probe_bluetooth(mac: str) -> tuple[bool, str | None]:
+    """Probe whether the printer is powered on via direct RFCOMM channel 1 connect.
 
-
-def probe_sdp_via_sdptool(mac: str) -> bool:
-    try:
-        res = subprocess.run(
-            ["sdptool", "search", "--bdaddr", mac, "SP"],
-            capture_output=True,
-            text=True,
-            timeout=SDP_TIMEOUT_S,
-            check=False,
-        )
-        out = res.stdout or ""
-        return res.returncode == 0 and ("Channel:" in out or "Service Name:" in out)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return False
-
-
-def probe_bluetooth(mac: str) -> bool:
-    """Probe whether the printer is powered on and reachable without CAP_NET_RAW."""
-    if is_bluez_connected(mac):
-        return True
-
+    Uses the exact same socket.AF_BLUETOOTH / BTPROTO_RFCOMM mechanism as
+    mt610bt, so it works without BlueZ pairing or CAP_NET_RAW.
+    Returns (reachable, error_reason).
+    """
     sock = None
-    fallback_to_sdptool = False
     try:
-        sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+        sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
         sock.settimeout(PROBE_TIMEOUT_S)
-        sock.connect((mac, SDP_PSM))
-        return True
+        sock.connect((mac, RFCOMM_CHANNEL))
+        return True, None
     except (OSError, TimeoutError) as exc:
-        err_no = getattr(exc, "errno", None)
-        if err_no in (errno.EPROTONOSUPPORT, errno.EAFNOSUPPORT, errno.EINVAL):
-            fallback_to_sdptool = True
-        else:
-            return False
-    except AttributeError:
-        fallback_to_sdptool = True
+        reason = getattr(exc, "strerror", None) or str(exc) or exc.__class__.__name__
+        return False, reason
     finally:
         if sock is not None:
             try:
                 sock.close()
             except OSError:
                 pass
-
-    if fallback_to_sdptool:
-        return probe_sdp_via_sdptool(mac)
-    return False
 
 
 def run_cmd(cmd: list[str]) -> bool:
@@ -277,7 +231,7 @@ def main() -> int:
             _stop_event.wait(POLL_INTERVAL_S)
             continue
 
-        reachable = probe_bluetooth(mac)
+        reachable, reason = probe_bluetooth(mac)
         queues_tuple = tuple(queues)
 
         if reachable:
@@ -292,14 +246,17 @@ def main() -> int:
             if fail_count >= OFFLINE_DEBOUNCE_FAILS:
                 if current_state != "offline" or queues_tuple != applied_queues:
                     log(
-                        f"Printer {mac} is OFFLINE after {fail_count} failed probes; "
-                        f"hiding from AirPrint and disabling {', '.join(queues)}."
+                        f"Printer {mac} is OFFLINE after {fail_count} failed probes ({reason}); "
+                        f"hiding from AirPrint, rejecting new jobs, and disabling {', '.join(queues)}."
                     )
                     apply_queue_state(queues, online=False)
                     current_state = "offline"
                     applied_queues = queues_tuple
             else:
-                log(f"Probe failed for {mac} ({fail_count}/{OFFLINE_DEBOUNCE_FAILS}); waiting to confirm offline.")
+                log(
+                    f"Probe failed for {mac} ({fail_count}/{OFFLINE_DEBOUNCE_FAILS}): "
+                    f"{reason}; waiting to confirm offline."
+                )
 
         _stop_event.wait(POLL_INTERVAL_S)
 
