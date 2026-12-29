@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.5.8] — 2026-12-29
+
+- Eliminate duplicate Bluetooth prints and retry loops in
+  `/usr/lib/cups/backend/mt610bt`:
+  - Track transmitted bytes incrementally (`bytes_sent`) and never return a
+    CUPS retry exit code (`7`) once `bytes_sent > 0`; post-send
+    `ConnectionResetError`/`BrokenPipeError` or `shutdown()`/`close()` warnings
+    log a `WARNING:` and exit `0` so the job is never reprinted.
+  - Fail fast when the printer is powered off: attempt at most 2 RFCOMM
+    connections (6s timeout, 2s pause), log an `ERROR:` with MAC, channel, and
+    exception/errno (visible under `LogLevel warn`), and exit `1`
+    (`CUPS_BACKEND_FAILED`).
+  - Wait `0.5s` for buffer flush and always close the RFCOMM socket cleanly in
+    `finally:`; remove leftover `/run/mt610bt.lock` lockfile handling.
+- Prevent queues from ever getting stuck in `Paused`:
+  - Set `ErrorPolicy abort-job` in the managed `cupsd.conf` block and apply
+    `lpadmin -p <queue> -o printer-error-policy=abort-job` to all `mt610bt://`
+    queues on startup alongside `cupsaccept`, `cupsenable`, and
+    `printer-is-shared=true`.
+
 ## [1.5.7] — 2026-12-29
 
 - Remove the auto-pausing background Bluetooth presence monitor

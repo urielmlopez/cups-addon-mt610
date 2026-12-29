@@ -22,20 +22,19 @@ import time
 from urllib.parse import parse_qs, urlparse
 
 # Standard CUPS backend exit codes from <cups/backend.h>
-# NOTE: 2 is CUPS_BACKEND_AUTH_REQUIRED and 5 is CUPS_BACKEND_CANCEL!
 CUPS_BACKEND_OK = 0
 CUPS_BACKEND_FAILED = 1
-CUPS_BACKEND_RETRY = 6
-CUPS_BACKEND_RETRY_CURRENT = 7
 
 DEFAULT_CHANNEL = 1
 CHUNK_SIZE = 4096
-CONNECT_TIMEOUT_S = 10
+CONNECT_ATTEMPTS = 2
+CONNECT_TIMEOUT_S = 6
+CONNECT_RETRY_DELAY_S = 2
 SEND_TIMEOUT_S = 60
-SDP_TIMEOUT_S = 8
+SDP_TIMEOUT_S = 4
+POST_SEND_FLUSH_S = 0.5
 SPOOLED_MAX_BYTES = 4 * 1024 * 1024
 OPTIONS_PATH = "/data/options.json"
-LOCKFILE_PATH = "/run/mt610bt.lock"
 
 MAC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
 CHANNEL_RE = re.compile(r"Channel:\s*(\d+)", re.IGNORECASE)
@@ -154,48 +153,72 @@ def discovery() -> int:
     return CUPS_BACKEND_OK
 
 
-def stream_job_data(sock: socket.socket, data_file, total_bytes: int, copies: int) -> int:
-    sent_total = 0
-    for copy_idx in range(copies):
+def connect_rfcomm(mac: str, channel: int) -> tuple[socket.socket | None, Exception | None]:
+    """Attempt up to CONNECT_ATTEMPTS RFCOMM connections before failing fast."""
+    last_exc: Exception | None = None
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
         if _stop_event.is_set():
-            return -1
-        data_file.seek(0)
-        if copies > 1:
-            log(f"INFO: Sending copy {copy_idx + 1} of {copies}...")
-        while True:
+            return None, None
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
+            sock.settimeout(CONNECT_TIMEOUT_S)
+            sock.connect((mac, channel))
+            return sock, None
+        except (OSError, TimeoutError) as exc:
+            last_exc = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if attempt < CONNECT_ATTEMPTS and not _stop_event.is_set():
+                log(
+                    f"INFO: RFCOMM connect attempt {attempt}/{CONNECT_ATTEMPTS} to {mac} "
+                    f"(channel {channel}) failed ({exc}); retrying in {CONNECT_RETRY_DELAY_S}s..."
+                )
+                _stop_event.wait(CONNECT_RETRY_DELAY_S)
+    return None, last_exc
+
+
+def stream_job_data(
+    sock: socket.socket, data_file, total_bytes: int, copies: int
+) -> tuple[int, bool, Exception | None]:
+    """Stream raster data in chunks, accurately tracking every byte sent.
+
+    Returns (bytes_sent, cancelled, error).
+    """
+    bytes_sent = 0
+    try:
+        for copy_idx in range(copies):
             if _stop_event.is_set():
-                return -1
-            chunk = data_file.read(CHUNK_SIZE)
-            if not chunk:
-                break
-            sock.sendall(chunk)
-            sent_total += len(chunk)
-            if total_bytes > 0 and copies == 1:
-                pct = min(100, int((sent_total * 100) / total_bytes))
-                if sent_total == total_bytes or sent_total % (CHUNK_SIZE * 16) == 0:
-                    log(f"INFO: Sending print data... {pct}% ({sent_total}/{total_bytes} bytes)")
-    return sent_total
-
-
-def _acquire_lockfile() -> bool:
-    try:
-        os.makedirs(os.path.dirname(LOCKFILE_PATH), exist_ok=True)
-        with open(LOCKFILE_PATH, "w", encoding="utf-8") as fh:
-            fh.write(f"{os.getpid()}\n")
-        return True
-    except OSError as exc:
-        log(f"WARNING: Could not write lockfile {LOCKFILE_PATH}: {exc}")
-        return False
-
-
-def _release_lockfile() -> None:
-    try:
-        with open(LOCKFILE_PATH, "r", encoding="utf-8") as fh:
-            owner = fh.read().strip()
-        if owner == str(os.getpid()):
-            os.unlink(LOCKFILE_PATH)
-    except OSError:
-        pass
+                return bytes_sent, True, None
+            data_file.seek(0)
+            if copies > 1:
+                log(f"INFO: Sending copy {copy_idx + 1} of {copies}...")
+            while True:
+                if _stop_event.is_set():
+                    return bytes_sent, True, None
+                chunk = data_file.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                offset = 0
+                while offset < len(chunk):
+                    if _stop_event.is_set():
+                        return bytes_sent, True, None
+                    written = sock.send(view[offset:])
+                    if written == 0:
+                        raise ConnectionResetError("Bluetooth RFCOMM socket closed by printer")
+                    offset += written
+                    bytes_sent += written
+                if total_bytes > 0 and copies == 1:
+                    pct = min(100, int((bytes_sent * 100) / total_bytes))
+                    if bytes_sent == total_bytes or bytes_sent % (CHUNK_SIZE * 16) == 0:
+                        log(f"INFO: Sending print data... {pct}% ({bytes_sent}/{total_bytes} bytes)")
+    except (OSError, TimeoutError) as exc:
+        return bytes_sent, False, exc
+    return bytes_sent, False, None
 
 
 def main() -> int:
@@ -226,7 +249,7 @@ def main() -> int:
         copies = 1
 
     # Buffer stdin into a spooled temp file so upstream filters (e.g. raster-mt610)
-    # finish cleanly without SIGPIPE while waiting for the Bluetooth printer.
+    # finish cleanly without SIGPIPE while connecting to the Bluetooth printer.
     owns_file = False
     if len(sys.argv) == 7:
         input_path = sys.argv[6]
@@ -260,58 +283,80 @@ def main() -> int:
             log("INFO: Empty print job (0 bytes); nothing to send.")
             return CUPS_BACKEND_OK
 
-        lock_held = _acquire_lockfile()
-        try:
-            channel = explicit_channel if explicit_channel is not None else lookup_rfcomm_channel(mac)
+        channel = explicit_channel if explicit_channel is not None else lookup_rfcomm_channel(mac)
 
-            log("STATE: +connecting-to-device")
-            log("INFO: Connecting to iDPRT MT610 over Bluetooth...")
+        log("STATE: +connecting-to-device")
+        log(f"INFO: Connecting to iDPRT MT610 at {mac} (RFCOMM channel {channel})...")
 
-            sock = None
-            try:
-                sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
-                sock.settimeout(CONNECT_TIMEOUT_S)
-                sock.connect((mac, channel))
-            except (OSError, TimeoutError) as exc:
-                if sock is not None:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-                log("STATE: +offline-report")
-                log(f"INFO: Printer is powered off or not connected; aborting job attempt. ({exc})")
-                return CUPS_BACKEND_RETRY_CURRENT
-
-            try:
-                log("STATE: -connecting-to-device,-offline-report")
-                log("INFO: Connected to iDPRT MT610; sending print job...")
-                sock.settimeout(SEND_TIMEOUT_S)
-                sent_total = stream_job_data(sock, data_file, total_bytes, copies)
-                if sent_total < 0:
-                    return CUPS_BACKEND_OK
-
-                try:
-                    sock.shutdown(socket.SHUT_WR)
-                except OSError:
-                    pass
-                # Allow the printer to receive the final RFCOMM frame before closing
-                time.sleep(0.5)
-            except (OSError, TimeoutError) as exc:
-                log("STATE: +offline-report,+connecting-to-device")
-                log(f"WARNING: Lost Bluetooth connection to {mac} ({exc}); will retry once.")
-                return CUPS_BACKEND_RETRY_CURRENT
-            finally:
+        sock, conn_exc = connect_rfcomm(mac, channel)
+        if _stop_event.is_set():
+            if sock is not None:
                 try:
                     sock.close()
                 except OSError:
                     pass
-
-            log("STATE: -connecting-to-device,-offline-report")
-            log("INFO: Print job sent cleanly.")
             return CUPS_BACKEND_OK
+
+        if sock is None:
+            errno_val = getattr(conn_exc, "errno", None)
+            exc_name = conn_exc.__class__.__name__ if conn_exc is not None else "OSError"
+            log("STATE: +offline-report")
+            log(
+                f"ERROR: Unable to connect to iDPRT MT610 at {mac} (RFCOMM channel {channel}) "
+                f"after {CONNECT_ATTEMPTS} attempts: {exc_name} (errno={errno_val}): {conn_exc}"
+            )
+            return CUPS_BACKEND_FAILED
+
+        bytes_sent = 0
+        try:
+            log("STATE: -connecting-to-device,-offline-report")
+            log("INFO: Connected to iDPRT MT610; sending print job...")
+            sock.settimeout(SEND_TIMEOUT_S)
+
+            bytes_sent, cancelled, send_exc = stream_job_data(sock, data_file, total_bytes, copies)
+            if cancelled:
+                return CUPS_BACKEND_OK
+
+            if send_exc is not None:
+                if bytes_sent > 0:
+                    # Data has already reached the printer; never retry to prevent duplicate prints.
+                    log(
+                        f"WARNING: Bluetooth RFCOMM link closed after transmitting {bytes_sent}/{total_bytes} "
+                        f"bytes to {mac} (channel {channel}): {send_exc.__class__.__name__} "
+                        f"(errno={getattr(send_exc, 'errno', None)}): {send_exc}; "
+                        "treating job as complete to prevent duplicate printing."
+                    )
+                    log("STATE: -connecting-to-device,-offline-report")
+                    return CUPS_BACKEND_OK
+                log("STATE: +offline-report")
+                log(
+                    f"ERROR: Failed before transmitting any bytes to {mac} (channel {channel}): "
+                    f"{send_exc.__class__.__name__} (errno={getattr(send_exc, 'errno', None)}): {send_exc}"
+                )
+                return CUPS_BACKEND_FAILED
+
+            # Allow the Bluetooth buffer to flush before tearing down the RFCOMM link.
+            time.sleep(POST_SEND_FLUSH_S)
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except (OSError, TimeoutError) as exc:
+                log(
+                    f"WARNING: Post-send RFCOMM shutdown warning for {mac} (channel {channel}) "
+                    f"after {bytes_sent} bytes: {exc.__class__.__name__} "
+                    f"(errno={getattr(exc, 'errno', None)}): {exc}"
+                )
         finally:
-            if lock_held:
-                _release_lockfile()
+            try:
+                sock.close()
+            except (OSError, TimeoutError) as exc:
+                log(
+                    f"WARNING: Post-send RFCOMM close warning for {mac} (channel {channel}): "
+                    f"{exc.__class__.__name__} (errno={getattr(exc, 'errno', None)}): {exc}"
+                )
+
+        log("STATE: -connecting-to-device,-offline-report")
+        log(f"INFO: Print job sent cleanly ({bytes_sent} bytes).")
+        return CUPS_BACKEND_OK
     finally:
         if owns_file:
             data_file.close()
