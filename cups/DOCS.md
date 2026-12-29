@@ -18,7 +18,7 @@ On `aarch64` (Raspberry Pi 4 / Home Assistant OS), the vendor's `x86_64` `raster
 4. Select the detected iDPRT MT610 USB printer, enable **Share This Printer**, and choose the pre-installed **iDPRT MT610** PPD/driver.
 5. Complete the wizard. The shared printer will be advertised on your local network via AirPrint/Bonjour.
 
-## Setup (Bluetooth — `mt610bt://AA:BB:CC:DD:EE:FF`)
+## Setup (Bluetooth — `mt610bt://AABBCCDDEEFF`)
 
 1. If you have not already paired the printer with the Raspberry Pi 4's BlueZ stack, pair and trust it once from the host SSH/Terminal add-on:
    ```sh
@@ -32,7 +32,7 @@ On `aarch64` (Raspberry Pi 4 / Home Assistant OS), the vendor's `x86_64` `raster
    ```
    (The add-on uses `host_dbus: true` and does **not** run Bluetooth scans, so it will not interfere with Home Assistant's Bluetooth integration.)
 2. Open `http://homeassistant.local:631` → **Administration** → **Add Printer** and sign in.
-3. Under **Local Printers**, select **iDPRT MT610 Bluetooth (`AA:BB:CC:DD:EE:FF`)** — its connection URI will be `mt610bt://AA:BB:CC:DD:EE:FF`. (You can also add an optional `?channel=N` suffix if your device uses a non-standard RFCOMM channel; otherwise SDP lookup is attempted with a fallback to channel `1`.)
+3. Under **Local Printers**, select **iDPRT MT610 Bluetooth (`AA:BB:CC:DD:EE:FF`)** — its connection URI will be `mt610bt://AABBCCDDEEFF` (CUPS rejects colons in URI hostnames). (You can also add an optional `?channel=N` suffix if your device uses a non-standard RFCOMM channel; otherwise SDP lookup is attempted with a fallback to channel `1`.)
 4. Give the queue a name (e.g. `MT610_BT`), enable **Share This Printer**, and select the pre-installed **iDPRT MT610** PPD/driver.
 5. Complete the wizard.
 

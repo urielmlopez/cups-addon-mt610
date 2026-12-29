@@ -35,11 +35,11 @@
 *UIConstraints: *PaperType 2 *PostPrintAction 1 
 *UIConstraints: *PaperType 3 *PostPrintAction 1 
 
-*MaxMediaWidth: "594"
+*MaxMediaWidth: "612"
 *MaxMediaHeight: "8500"
 *HWMargins: 0 0 0 0
 *CustomPageSize True: "pop pop pop <</PageSize[5 -2 roll]/ImagingBBox null>>setpagedevice"
-*ParamCustomPageSize Width: 1 points 56 594
+*ParamCustomPageSize Width: 1 points 56 612
 *ParamCustomPageSize Height: 2 points 28 8500
 *ParamCustomPageSize WidthOffset: 3 points 0 0
 *ParamCustomPageSize HeightOffset: 4 points 0 0
@@ -52,43 +52,47 @@
 *OpenUI *PageSize/PageSize: PickOne
 *OrderDependency: 10 AnySetup *PageSize
 *DefaultPageSize: Letter
-*PageSize A4/210 x 297 mm: "<</PageSize[577 841]/ImagingBBox null>>setpagedevice"
-*PageSize Letter/216 x 279 mm: "<</PageSize[594 791]/ImagingBBox null>>setpagedevice"
-*PageSize A5/148 x 210 mm: "<</PageSize[402 594]/ImagingBBox null>>setpagedevice"
-*PageSize w110h110/110 x 110 mm: "<</PageSize[294 311]/ImagingBBox null>>setpagedevice"
-*PageSize w200h200/200 x 200 mm: "<</PageSize[549 566]/ImagingBBox null>>setpagedevice"
-*PageSize w150h150/150 x 150 mm: "<</PageSize[408 424]/ImagingBBox null>>setpagedevice"
-*PageSize w100h100/100 x 100 mm: "<</PageSize[266 283]/ImagingBBox null>>setpagedevice"
+*PageSize A4/A4 (8.3 x 11.7 in): "<</PageSize[577 841]/ImagingBBox null>>setpagedevice"
+*PageSize Letter/US Letter (8.5 x 11 in): "<</PageSize[594 791]/ImagingBBox null>>setpagedevice"
+*PageSize Legal/US Legal (8.5 x 14 in): "<</PageSize[612 1008]/ImagingBBox null>>setpagedevice"
+*PageSize A5/A5 (5.8 x 8.3 in): "<</PageSize[402 594]/ImagingBBox null>>setpagedevice"
+*PageSize w110h110/4.3 x 4.3 in: "<</PageSize[294 311]/ImagingBBox null>>setpagedevice"
+*PageSize w200h200/8 x 8 in: "<</PageSize[549 566]/ImagingBBox null>>setpagedevice"
+*PageSize w150h150/6 x 6 in: "<</PageSize[408 424]/ImagingBBox null>>setpagedevice"
+*PageSize w100h100/4 x 4 in: "<</PageSize[266 283]/ImagingBBox null>>setpagedevice"
 *CloseUI: *PageSize
 
 *OpenUI *PageRegion/Media Size: PickOne
 *OrderDependency: 10 AnySetup *PageRegion
 *DefaultPageRegion: Letter
-*PageRegion A4/210 x 297 mm: "<</PageSize[577 841]/ImagingBBox null>>setpagedevice"
-*PageRegion Letter/216 x 279 mm: "<</PageSize[594 791]/ImagingBBox null>>setpagedevice"
-*PageRegion A5/148 x 210 mm: "<</PageSize[402 594]/ImagingBBox null>>setpagedevice"
-*PageRegion w110h110/110 x 110 mm: "<</PageSize[294 311]/ImagingBBox null>>setpagedevice"
-*PageRegion w200h200/200 x 200 mm: "<</PageSize[549 566]/ImagingBBox null>>setpagedevice"
-*PageRegion w150h150/150 x 150 mm: "<</PageSize[408 424]/ImagingBBox null>>setpagedevice"
-*PageRegion w100h100/100 x 100 mm: "<</PageSize[266 283]/ImagingBBox null>>setpagedevice"
+*PageRegion A4/A4 (8.3 x 11.7 in): "<</PageSize[577 841]/ImagingBBox null>>setpagedevice"
+*PageRegion Letter/US Letter (8.5 x 11 in): "<</PageSize[594 791]/ImagingBBox null>>setpagedevice"
+*PageRegion Legal/US Legal (8.5 x 14 in): "<</PageSize[612 1008]/ImagingBBox null>>setpagedevice"
+*PageRegion A5/A5 (5.8 x 8.3 in): "<</PageSize[402 594]/ImagingBBox null>>setpagedevice"
+*PageRegion w110h110/4.3 x 4.3 in: "<</PageSize[294 311]/ImagingBBox null>>setpagedevice"
+*PageRegion w200h200/8 x 8 in: "<</PageSize[549 566]/ImagingBBox null>>setpagedevice"
+*PageRegion w150h150/6 x 6 in: "<</PageSize[408 424]/ImagingBBox null>>setpagedevice"
+*PageRegion w100h100/4 x 4 in: "<</PageSize[266 283]/ImagingBBox null>>setpagedevice"
 *CloseUI: *PageRegion
 
 *DefaultImageableArea: Letter
-*ImageableArea A4/210 x 297 mm: "0 0 577 841"
-*ImageableArea Letter/216 x 279 mm: "0 0 594 791"
-*ImageableArea A5/148 x 210 mm: "0 0 402 594"
-*ImageableArea w110h110/110 x 110 mm: "0 0 294 311"
-*ImageableArea w200h200/200 x 200 mm: "0 0 549 566"
-*ImageableArea w150h150/150 x 150 mm: "0 0 408 424"
-*ImageableArea w100h100/100 x 100 mm: "0 0 266 283"
+*ImageableArea A4/A4 (8.3 x 11.7 in): "0 0 577 841"
+*ImageableArea Letter/US Letter (8.5 x 11 in): "0 0 594 791"
+*ImageableArea Legal/US Legal (8.5 x 14 in): "0 0 612 1008"
+*ImageableArea A5/A5 (5.8 x 8.3 in): "0 0 402 594"
+*ImageableArea w110h110/4.3 x 4.3 in: "0 0 294 311"
+*ImageableArea w200h200/8 x 8 in: "0 0 549 566"
+*ImageableArea w150h150/6 x 6 in: "0 0 408 424"
+*ImageableArea w100h100/4 x 4 in: "0 0 266 283"
 *DefaultPaperDimension: Letter
-*PaperDimension A4/210 x 297 mm: "577 841"
-*PaperDimension Letter/216 x 279 mm: "594 791"
-*PaperDimension A5/148 x 210 mm: "402 594"
-*PaperDimension w110h110/110 x 110 mm: "294 311"
-*PaperDimension w200h200/200 x 200 mm: "549 566"
-*PaperDimension w150h150/150 x 150 mm: "408 424"
-*PaperDimension w100h100/100 x 100 mm: "266 283"
+*PaperDimension A4/A4 (8.3 x 11.7 in): "577 841"
+*PaperDimension Letter/US Letter (8.5 x 11 in): "594 791"
+*PaperDimension Legal/US Legal (8.5 x 14 in): "612 1008"
+*PaperDimension A5/A5 (5.8 x 8.3 in): "402 594"
+*PaperDimension w110h110/4.3 x 4.3 in: "294 311"
+*PaperDimension w200h200/8 x 8 in: "549 566"
+*PaperDimension w150h150/6 x 6 in: "408 424"
+*PaperDimension w100h100/4 x 4 in: "266 283"
 
 *OpenUI *Resolution/Resolution: PickOne
 *OrderDependency: 10 AnySetup *Resolution
