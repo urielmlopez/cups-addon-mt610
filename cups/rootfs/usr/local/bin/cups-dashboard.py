@@ -21,6 +21,7 @@ LISTEN_PORT = 8099
 SPOOL_DIR = "/data/spool"
 OPTIONS_PATH = "/data/options.json"
 SPOOLER_STATUS_PATH = "/run/mt610-spooler-status.json"
+SPOOLER_PID_PATH = "/run/mt610-spooler.pid"
 AVAHI_SOCKET = "/run/avahi-daemon/socket"
 PPD_DIR = "/config/ppd"
 TESTPRINT_CANDIDATES = (
@@ -316,6 +317,29 @@ def clear_spool_jobs() -> tuple[bool, int, str]:
     except OSError as exc:
         return False, cleared, f"Failed to clear spool: {exc}"
     return True, cleared, f"Cleared {cleared} queued job(s)"
+
+
+def trigger_spooler_retry() -> tuple[bool, str, int]:
+    try:
+        with open(SPOOLER_PID_PATH, "r", encoding="utf-8") as fh:
+            pid = int(fh.read().strip())
+    except FileNotFoundError:
+        return False, "Bluetooth spooler is not running (PID file missing)", HTTPStatus.SERVICE_UNAVAILABLE
+    except (OSError, ValueError) as exc:
+        return False, f"Could not read spooler PID: {exc}", HTTPStatus.INTERNAL_SERVER_ERROR
+
+    sig = getattr(signal, "SIGUSR1", None)
+    if sig is None:
+        return False, "SIGUSR1 not supported on this platform", HTTPStatus.INTERNAL_SERVER_ERROR
+
+    try:
+        os.kill(pid, sig)
+    except ProcessLookupError:
+        return False, "Bluetooth spooler process is not running", HTTPStatus.SERVICE_UNAVAILABLE
+    except OSError as exc:
+        return False, f"Failed to signal spooler: {exc}", HTTPStatus.INTERNAL_SERVER_ERROR
+
+    return True, "Triggered immediate Bluetooth retry", HTTPStatus.OK
 
 
 def validate_printer_name(raw_name: str) -> str | None:
@@ -904,6 +928,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <h2 class="section-title">Spool Queue <span class="count-badge" id="spoolCountBadge">0</span></h2>
       <div class="actions">
         <span class="brand-sub" id="lastPrintedText"></span>
+        <button class="btn btn-sm btn-primary" id="retrySpoolBtn" disabled>Retry Now</button>
         <button class="btn btn-sm btn-danger" id="clearSpoolBtn" disabled>Clear All</button>
       </div>
     </div>
@@ -1049,6 +1074,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     } else if (spooler.state === "printing") {
       pill.className = "pill printing";
       pillText.textContent = "Printing";
+    } else if (spooler.state === "connecting") {
+      pill.className = "pill waiting";
+      pillText.textContent = "Connecting...";
     } else if (spooler.state === "waiting_for_printer" || waiting > 0) {
       pill.className = "pill waiting";
       pillText.textContent = "Waiting for Printer";
@@ -1067,6 +1095,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     mSpool.className = "metric-val" + (waiting > 0 ? " text-amber" : "");
     document.getElementById("mSpoolSub").textContent =
       spooler.state === "printing" ? "Streaming over Bluetooth..."
+      : spooler.state === "connecting" ? "Connecting to MT610..."
       : waiting > 0 ? "Waiting for MT610 power-on"
       : "Idle · Zero BT traffic";
 
@@ -1084,6 +1113,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     document.getElementById("printerCountBadge").textContent = String(printers.length);
     document.getElementById("topTestPrintBtn").disabled = printers.length === 0;
     document.getElementById("topClearSpoolBtn").disabled = waiting === 0;
+    document.getElementById("retrySpoolBtn").disabled = waiting === 0;
     document.getElementById("clearSpoolBtn").disabled = waiting === 0;
 
     const lastPrintedEl = document.getElementById("lastPrintedText");
@@ -1206,6 +1236,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
   document.getElementById("topClearSpoolBtn").addEventListener("click", handleClearSpool);
   document.getElementById("clearSpoolBtn").addEventListener("click", handleClearSpool);
 
+  document.getElementById("retrySpoolBtn").addEventListener("click", async () => {
+    const btn = document.getElementById("retrySpoolBtn");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("api/spool/retry", { method: "POST" });
+      showToast(res.message || "Retrying now...");
+      setTimeout(refreshAll, 800);
+    } catch (err) {
+      showToast(err.message, true);
+      btn.disabled = false;
+    }
+  });
+
   document.getElementById("printerContainer").addEventListener("click", async (ev) => {
     const btn = ev.target.closest("button[data-action]");
     if (!btn) return;
@@ -1298,6 +1341,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self._drain_body()
         path = self._normalized_path()
+
+        if path == "/api/spool/retry":
+            ok, msg, status = trigger_spooler_retry()
+            self._send_json({"ok": ok, "message": msg} if ok else {"error": msg}, status)
+            return
 
         if path == "/api/spool/clear":
             ok, cleared, msg = clear_spool_jobs()
