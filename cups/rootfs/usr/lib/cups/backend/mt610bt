@@ -242,7 +242,7 @@ def main() -> int:
         channel = explicit_channel if explicit_channel is not None else lookup_rfcomm_channel(mac)
 
         log("STATE: +connecting-to-device")
-        log(f"INFO: Connecting to iDPRT MT610 at {mac} (RFCOMM channel {channel})...")
+        log("INFO: Connecting to iDPRT MT610 over Bluetooth...")
 
         sock = None
         try:
@@ -255,16 +255,14 @@ def main() -> int:
                     sock.close()
                 except OSError:
                     pass
-            log("STATE: +connecting-to-device")
-            log(
-                f"INFO: Printer {mac} is offline or unreachable ({exc}); "
-                "waiting for printer to power on..."
-            )
+            log("STATE: +offline-report")
+            log(f"INFO: Printer is powered off or not connected; waiting to retry... ({exc})")
             _stop_event.wait(RETRY_BACKOFF_S)
             return CUPS_BACKEND_RETRY_CURRENT
 
         try:
-            log("STATE: -connecting-to-device")
+            log("STATE: -connecting-to-device,-offline-report")
+            log("INFO: Connected to iDPRT MT610; sending print job...")
             sock.settimeout(SEND_TIMEOUT_S)
             sent_total = stream_job_data(sock, data_file, total_bytes, copies)
             if sent_total < 0:
@@ -277,7 +275,7 @@ def main() -> int:
             # Allow the printer to receive the final RFCOMM frame before closing
             time.sleep(0.5)
         except (OSError, TimeoutError) as exc:
-            log("STATE: +connecting-to-device")
+            log("STATE: +offline-report,+connecting-to-device")
             log(f"WARNING: Lost Bluetooth connection to {mac} ({exc}); will retry job.")
             _stop_event.wait(RETRY_BACKOFF_S)
             return CUPS_BACKEND_RETRY_CURRENT
@@ -287,7 +285,8 @@ def main() -> int:
             except OSError:
                 pass
 
-        log(f"INFO: Sent {sent_total} bytes to iDPRT MT610 ({mac}).")
+        log("STATE: -connecting-to-device,-offline-report")
+        log("INFO: Print job sent cleanly.")
         return CUPS_BACKEND_OK
     finally:
         if owns_file:

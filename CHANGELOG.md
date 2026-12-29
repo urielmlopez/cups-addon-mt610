@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.5.2] — 2026-12-29
+
+- Fix `avahi-daemon` startup on the private container D-Bus for AirPrint:
+  ensure `/etc/dbus-1/cups-system.conf` includes `system.d` policy directories,
+  set `/run/cups-dbus` permissions to `755`, export `DBUS_SYSTEM_BUS_ADDRESS`
+  before starting `avahi-daemon --daemonize --no-rlimits` and `cupsd`, and stop
+  hiding `avahi-daemon` stderr on failure.
+- Add live CUPS `STATE:` and `INFO:` status updates to
+  `/usr/lib/cups/backend/mt610bt` (`+connecting-to-device`, `+offline-report`,
+  and clearing both on connect/completion).
+- Add `webui: "http://[HOST]:631"` in `cups/config.yaml` to show the **Open Web
+  UI** button on the Home Assistant add-on Info tab.
+- Copy `CHANGELOG.md` to `cups/CHANGELOG.md` so Home Assistant Supervisor shows
+  release notes in the add-on update dialog.
+
 ## [1.5.1] — 2026-12-29
 
 - Fix `Bad device-uri` error when adding the Bluetooth printer in CUPS:
