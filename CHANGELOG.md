@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.6.2] — 2026-12-29
+
+- Fix Bluetooth spooler connection timeouts (`mt610-spooler.py`):
+  - Restore the `1.5.2` `sdptool search --bdaddr <MAC> SP` SDP SPP channel
+    discovery (8s timeout, falling back to channel `1`) right before RFCOMM
+    connect, and increase the RFCOMM connect timeout from `6s` to `12s` for
+    Classic Bluetooth paging alongside HAOS BLE scanning.
+  - Throttle offline log lines to once when entering the waiting state and at
+    most once every 5 minutes (or when the queued job count changes), avoiding
+    log spam when errors alternate between `Host is down` and `timed out`.
+- Fix iOS AirPrint hanging at ~95% and retrying (`cups.sh` & `mt610bt`):
+  - Set `PreserveJobHistory Yes` and `PreserveJobFiles No` so completed job
+    metadata remains available when iOS polls `Get-Job-Attributes` right after
+    `mt610bt` exits `0`.
+  - Set `Order allow,deny` + `Allow all` (no auth) on `<Location />`,
+    `<Location /printers>`, `<Location /jobs>`, and the `<Policy default>`
+    job/status `<Limit>` blocks so IPv6 AirPrint clients are never rejected.
+  - Set `LogLevel info` in `cupsd.conf` so Home Assistant logs show IPP
+    requests and status codes clearly.
+  - Ensure `mt610bt` always drains `stdin` to EOF and exits `0` without
+    emitting `ERROR:` or `STATE: +offline-report`.
+- Rewrite `cups/DOCS.md` and `cups/README.md` in a polished Music Assistant–style
+  layout for the Home Assistant add-on Info and Documentation tabs.
+
 ## [1.6.1] — 2026-12-29
 
 - Fix iOS AirPrint `ipps://` retries and duplicate queued jobs:
