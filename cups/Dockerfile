@@ -33,7 +33,13 @@ RUN \
         -e 's|(/var)?/run/dbus/system_bus_socket|/run/cups-dbus/system_bus_socket|g' \
         -e 's|(/var)?/run/dbus/pid|/run/cups-dbus/pid|g' \
         /usr/share/dbus-1/system.conf > /etc/dbus-1/cups-system.conf && \
+    grep -q '<includedir>/usr/share/dbus-1/system.d</includedir>' /etc/dbus-1/cups-system.conf || \
+        sed -i 's|</busconfig>|  <includedir>/usr/share/dbus-1/system.d</includedir>\n</busconfig>|' /etc/dbus-1/cups-system.conf && \
+    grep -q '<includedir>/etc/dbus-1/system.d</includedir>' /etc/dbus-1/cups-system.conf || \
+        sed -i 's|</busconfig>|  <includedir>/etc/dbus-1/system.d</includedir>\n</busconfig>|' /etc/dbus-1/cups-system.conf && \
     grep -q '/run/cups-dbus/system_bus_socket' /etc/dbus-1/cups-system.conf && \
+    mkdir -p /run/cups-dbus && \
+    chmod 755 /run/cups-dbus && \
     rm -rf /var/lib/apt/lists/*
 
 # Enable amd64 multiarch and QEMU user-mode emulation on arm64 (aarch64)

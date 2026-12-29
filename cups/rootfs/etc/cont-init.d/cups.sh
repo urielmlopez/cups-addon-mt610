@@ -395,10 +395,12 @@ lpinfo -m 2>/dev/null | head -20 || echo "CUPS not yet running; drivers will be 
 # org.freedesktop.Avahi without conflicting with the host daemon.
 echo "Starting D-Bus and Avahi for AirPrint..."
 mkdir -p /run/cups /run/dbus /run/cups-dbus /run/avahi-daemon
+chmod 755 /run/cups-dbus
 dbus-uuidgen --ensure >/dev/null 2>&1 || true
 
 if [ -S /run/dbus/system_bus_socket ]; then
     echo "Host D-Bus detected; starting private container D-Bus for Avahi/CUPS..."
+    export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/cups-dbus/system_bus_socket"
     if [ ! -S /run/cups-dbus/system_bus_socket ]; then
         rm -f /run/cups-dbus/pid
         dbus-daemon --config-file=/etc/dbus-1/cups-system.conf || echo "Warning: private dbus-daemon failed to start"
@@ -407,7 +409,9 @@ if [ -S /run/dbus/system_bus_socket ]; then
         [ -S /run/cups-dbus/system_bus_socket ] && break
         sleep 0.2
     done
-    export DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/cups-dbus/system_bus_socket"
+    if [ ! -S /run/cups-dbus/system_bus_socket ]; then
+        echo "Warning: /run/cups-dbus/system_bus_socket did not appear in time."
+    fi
 else
     if [ ! -S /run/dbus/system_bus_socket ]; then
         rm -f /run/dbus/pid
@@ -421,10 +425,10 @@ fi
 
 if [ ! -S /run/avahi-daemon/socket ]; then
     rm -f /run/avahi-daemon/pid
-    if avahi-daemon --daemonize --no-drop-root --no-rlimits; then
+    if avahi-daemon --daemonize --no-rlimits; then
         echo "Avahi started."
     else
-        echo "Warning: avahi-daemon failed; AirPrint discovery may not work."
+        echo "Warning: avahi-daemon failed (exit $?); AirPrint discovery may not work."
     fi
 fi
 for _ in $(seq 1 25); do
