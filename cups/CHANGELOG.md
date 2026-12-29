@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.5.7] — 2026-12-29
+
+- Remove the auto-pausing background Bluetooth presence monitor
+  (`mt610-bt-monitor.py`) so `mt610bt://` queues are no longer stuck in `Paused`
+  when `sdptool`/RFCOMM probes time out.
+- Add a one-shot startup step in `cups.sh` that waits for `cupsd` and
+  automatically runs `cupsaccept`, `cupsenable`, and
+  `lpadmin -p <queue> -o printer-is-shared=true` on any existing `mt610bt://`
+  queues so they start Idle, Accepting Jobs, and Shared.
+- Keep `JobRetryLimit 1` in `cupsd.conf` to prevent endless retries when the
+  printer is powered off.
+- Update `iDPRT_MT610.ppd` standard page sizes (`Letter`, `Legal`, `A4`, `A5`)
+  to exact PWG point dimensions (`612x792`, `612x1008`, `595x842`, `420x595`)
+  while preserving the thermal printhead printable widths (`594`, `594`, `577`,
+  `402` pt) via 9pt left/right margins in `*ImageableArea`, so iOS AirPrint
+  maps them to **Letter**, **Legal**, **A4**, and **A5** instead of `mm`.
+
 ## [1.5.6] — 2026-12-29
 
 - Tune Bluetooth presence monitor (`mt610-bt-monitor.py`) for Raspberry Pi 4:

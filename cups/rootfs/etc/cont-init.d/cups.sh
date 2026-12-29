@@ -459,12 +459,25 @@ if [ -f "$MT610_PPD_SRC" ] && [ -d "$CONFIG_DIR/ppd" ]; then
     done
 fi
 
-# Start lightweight Bluetooth presence monitor in the background if configured
-BT_MAC=$(jq -r '.bluetooth_mac // empty' /data/options.json 2>/dev/null || true)
-if [ -n "$BT_MAC" ] && [ -x /usr/local/bin/mt610-bt-monitor.py ]; then
-    echo "Starting Bluetooth presence monitor for ${BT_MAC}..."
-    /usr/local/bin/mt610-bt-monitor.py &
-fi
+# One-shot startup recovery: once cupsd is running, ensure any existing
+# mt610bt:// queues are unpaused, accepting jobs, and shared for AirPrint.
+(
+    for _ in $(seq 1 30); do
+        if lpstat -r 2>/dev/null | grep -q "scheduler is running"; then
+            break
+        fi
+        sleep 1
+    done
+    if lpstat -r 2>/dev/null | grep -q "scheduler is running"; then
+        while IFS= read -r queue; do
+            [ -n "$queue" ] || continue
+            echo "Enabling and sharing Bluetooth queue '${queue}'..."
+            cupsaccept "$queue" || true
+            cupsenable "$queue" || true
+            lpadmin -p "$queue" -o printer-is-shared=true || true
+        done < <(lpstat -v 2>/dev/null | awk '/mt610bt:\/\// { sub(/:$/, "", $3); print $3 }')
+    fi
+) &
 
 # Start CUPS service
 /usr/sbin/cupsd -f

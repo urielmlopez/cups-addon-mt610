@@ -93,9 +93,8 @@ RUN \
         /etc/cont-init.d/01-bluetooth.sh \
         /etc/cont-init.d/cups.sh \
         /etc/avahi/avahi-daemon.conf \
-        /usr/lib/cups/backend/mt610bt \
-        /usr/local/bin/mt610-bt-monitor.py && \
-    chmod 755 /etc/cont-init.d/01-bluetooth.sh /etc/cont-init.d/cups.sh /usr/local/bin/mt610-bt-monitor.py && \
+        /usr/lib/cups/backend/mt610bt && \
+    chmod 755 /etc/cont-init.d/01-bluetooth.sh /etc/cont-init.d/cups.sh && \
     chown root:root /usr/lib/cups/backend/mt610bt && \
     chmod 700 /usr/lib/cups/backend/mt610bt
 
