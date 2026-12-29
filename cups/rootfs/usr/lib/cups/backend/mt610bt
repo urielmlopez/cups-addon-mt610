@@ -151,6 +151,13 @@ def main() -> int:
                 dst.flush()
                 os.fsync(dst.fileno())
         except OSError as exc:
+            # Drain stdin to EOF so upstream filters exit cleanly without SIGPIPE
+            if not owns_src:
+                try:
+                    while src.read(CHUNK_SIZE):
+                        pass
+                except OSError:
+                    pass
             try:
                 os.unlink(tmp_path)
             except OSError:
@@ -212,8 +219,8 @@ def main() -> int:
                 os.unlink(cleanup_path)
             except OSError:
                 pass
-        log(f"ERROR: Failed to finalize spool file {bin_path}: {exc}")
-        return CUPS_BACKEND_FAILED
+        log(f"WARNING: Failed to finalize spool file {bin_path}: {exc}")
+        return CUPS_BACKEND_OK
 
     log("STATE: -connecting-to-device,-offline-report")
     log(

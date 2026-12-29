@@ -12,6 +12,7 @@ import os
 import re
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -22,16 +23,19 @@ STATUS_PATH = "/run/mt610-spooler-status.json"
 RECENT_JOBS_PATH = "/run/mt610-recent-jobs.json"
 RECENT_WINDOW_S = 120
 
-RFCOMM_CHANNEL = 1
-CONNECT_TIMEOUT_S = 6
+DEFAULT_CHANNEL = 1
+CONNECT_TIMEOUT_S = 12
 SEND_TIMEOUT_S = 60
+SDP_TIMEOUT_S = 8
 IDLE_POLL_S = 2
 OFFLINE_RETRY_S = 15
+OFFLINE_LOG_INTERVAL_S = 300
 BETWEEN_JOBS_S = 2
 POST_SEND_FLUSH_S = 0.5
 CHUNK_SIZE = 4096
 
 MAC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
+CHANNEL_RE = re.compile(r"Channel:\s*(\d+)", re.IGNORECASE)
 
 _stop_event = threading.Event()
 
@@ -202,29 +206,68 @@ def stream_file(sock: socket.socket, path: str) -> tuple[int, Exception | None]:
     return bytes_sent, None
 
 
+def lookup_rfcomm_channel(mac: str) -> int:
+    """Query BlueZ SDP for the Serial Port Profile (SPP / 0x1101) RFCOMM channel.
+
+    Matches the exact 1.5.2 mt610bt SDP sequence: queries sdptool with an 8s
+    timeout (which also pages the Classic BT link) and falls back to channel 1.
+    """
+    try:
+        result = subprocess.run(
+            ["sdptool", "search", "--bdaddr", mac, "SP"],
+            capture_output=True,
+            text=True,
+            timeout=SDP_TIMEOUT_S,
+            check=False,
+        )
+        output = result.stdout or ""
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return DEFAULT_CHANNEL
+
+    blocks = re.split(r"(?=Service Name:)", output)
+    fallback_channel: int | None = None
+    for block in blocks:
+        match = CHANNEL_RE.search(block)
+        if not match:
+            continue
+        ch = int(match.group(1))
+        if not (1 <= ch <= 30):
+            continue
+        if fallback_channel is None:
+            fallback_channel = ch
+        if re.search(r"(Serial Port|SPP|0x1101)", block, re.IGNORECASE):
+            return ch
+
+    if fallback_channel is not None:
+        return fallback_channel
+
+    return DEFAULT_CHANNEL
+
+
 def process_job(
     mac: str,
     path: str,
     pending_count: int,
     last_printed_at: str | None = None,
-    last_offline_key: tuple[int, str] | None = None,
-) -> tuple[str, str | None, str | None, tuple[int, str] | None]:
+    last_offline_count: int | None = None,
+    last_offline_log_ts: float = 0.0,
+) -> tuple[str, str | None, str | None, int | None, float]:
     """Attempt to deliver one spooled .bin file.
 
-    Returns (result, last_printed_at, last_error, last_offline_key) where
-    result is one of: "printed", "empty", "offline", "retry".
+    Returns (result, last_printed_at, last_error, last_offline_count, last_offline_log_ts)
+    where result is one of: "printed", "empty", "offline", "retry".
     """
     filename = os.path.basename(path)
     job_meta = read_job_metadata(path)
     try:
         file_size = os.path.getsize(path)
     except OSError:
-        return "empty", last_printed_at, None, None
+        return "empty", last_printed_at, None, None, 0.0
 
     if file_size == 0:
         remove_spool_file(path)
         log(f"Removed empty spool file {filename}.")
-        return "empty", last_printed_at, None, None
+        return "empty", last_printed_at, None, None, 0.0
 
     write_status(
         state="printing",
@@ -234,11 +277,13 @@ def process_job(
         last_error=None,
     )
 
+    channel = lookup_rfcomm_channel(mac)
+
     sock = None
     try:
         sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
         sock.settimeout(CONNECT_TIMEOUT_S)
-        sock.connect((mac, RFCOMM_CHANNEL))
+        sock.connect((mac, channel))
     except (OSError, TimeoutError) as exc:
         if sock is not None:
             try:
@@ -246,9 +291,15 @@ def process_job(
             except OSError:
                 pass
         reason = getattr(exc, "strerror", None) or str(exc) or exc.__class__.__name__
-        offline_key = (pending_count, reason)
-        if offline_key != last_offline_key:
-            log(f"Printer offline ({reason}); {pending_count} job(s) waiting in spool...")
+        now = time.monotonic()
+        should_log = (
+            last_offline_count is None
+            or pending_count != last_offline_count
+            or (now - last_offline_log_ts) >= OFFLINE_LOG_INTERVAL_S
+        )
+        if should_log:
+            log(f"Printer offline ({reason}; ch {channel}); {pending_count} job(s) waiting in spool...")
+            last_offline_log_ts = now
         write_status(
             state="waiting_for_printer",
             queued_count=pending_count,
@@ -256,7 +307,7 @@ def process_job(
             last_printed_at=last_printed_at,
             last_error=reason,
         )
-        return "offline", last_printed_at, reason, offline_key
+        return "offline", last_printed_at, reason, pending_count, last_offline_log_ts
 
     bytes_sent = 0
     send_exc: Exception | None = None
@@ -265,7 +316,6 @@ def process_job(
         bytes_sent, send_exc = stream_file(sock, path)
 
         if send_exc is None and bytes_sent > 0:
-            time.sleep(POST_SEND_FLUSH_S)
             try:
                 sock.shutdown(socket.SHUT_WR)
             except (OSError, TimeoutError) as exc:
@@ -273,6 +323,7 @@ def process_job(
                     f"Warning: post-send RFCOMM shutdown warning for {filename} "
                     f"({bytes_sent} bytes sent): {exc}"
                 )
+            time.sleep(POST_SEND_FLUSH_S)
         elif send_exc is not None and bytes_sent > 0:
             log(
                 f"Warning: RFCOMM link closed after {bytes_sent} bytes for {filename}: "
@@ -289,7 +340,7 @@ def process_job(
 
     if bytes_sent > 0:
         printed_at = utc_now_iso()
-        log(f"Printed {filename} ({bytes_sent} bytes) cleanly.")
+        log(f"Printed {filename} ({bytes_sent} bytes) cleanly via RFCOMM channel {channel}.")
         remaining = len(list_pending_jobs())
         write_status(
             state="idle" if remaining == 0 else "printing",
@@ -298,12 +349,18 @@ def process_job(
             last_printed_at=printed_at,
             last_error=None,
         )
-        return "printed", printed_at, None, None
+        return "printed", printed_at, None, None, 0.0
 
     err_reason = getattr(send_exc, "strerror", None) or str(send_exc) or "send failed"
-    offline_key = (pending_count, err_reason)
-    if offline_key != last_offline_key:
+    now = time.monotonic()
+    should_log = (
+        last_offline_count is None
+        or pending_count != last_offline_count
+        or (now - last_offline_log_ts) >= OFFLINE_LOG_INTERVAL_S
+    )
+    if should_log:
         log(f"Warning: failed before sending any bytes for {filename}: {send_exc}; will retry.")
+        last_offline_log_ts = now
     write_status(
         state="waiting_for_printer",
         queued_count=pending_count,
@@ -311,7 +368,7 @@ def process_job(
         last_printed_at=last_printed_at,
         last_error=err_reason,
     )
-    return "retry", last_printed_at, err_reason, offline_key
+    return "retry", last_printed_at, err_reason, pending_count, last_offline_log_ts
 
 
 def main() -> int:
@@ -324,11 +381,15 @@ def main() -> int:
         return 0
 
     os.makedirs(SPOOL_DIR, exist_ok=True)
-    log(f"Started Bluetooth spooler for {mac} (channel {RFCOMM_CHANNEL}, spool={SPOOL_DIR}).")
+    log(
+        f"Started Bluetooth spooler for {mac} "
+        f"(SDP+RFCOMM fallback ch {DEFAULT_CHANNEL}, timeout={CONNECT_TIMEOUT_S}s, spool={SPOOL_DIR})."
+    )
 
     last_printed_at: str | None = None
     last_error: str | None = None
-    last_offline_key: tuple[int, str] | None = None
+    last_offline_count: int | None = None
+    last_offline_log_ts = 0.0
     write_status(
         state="idle",
         queued_count=len(list_pending_jobs()),
@@ -341,7 +402,8 @@ def main() -> int:
         pending = list_pending_jobs()
         if not pending:
             last_error = None
-            last_offline_key = None
+            last_offline_count = None
+            last_offline_log_ts = 0.0
             write_status(
                 state="idle",
                 queued_count=0,
@@ -352,12 +414,13 @@ def main() -> int:
             _stop_event.wait(IDLE_POLL_S)
             continue
 
-        result, last_printed_at, last_error, last_offline_key = process_job(
+        result, last_printed_at, last_error, last_offline_count, last_offline_log_ts = process_job(
             mac,
             pending[0],
             len(pending),
             last_printed_at=last_printed_at,
-            last_offline_key=last_offline_key,
+            last_offline_count=last_offline_count,
+            last_offline_log_ts=last_offline_log_ts,
         )
         if result in ("offline", "retry"):
             _stop_event.wait(OFFLINE_RETRY_S)

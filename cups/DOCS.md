@@ -1,60 +1,67 @@
-# CUPS Print Server (MT610)
+# Home Assistant App: CUPS Print Server (MT610)
 
-This Home Assistant add-on runs CUPS with AirPrint/Avahi support on Debian Bookworm and includes the pre-installed **iDPRT MT610** USB thermal printer driver and PPD (`iDPRT_MT610.ppd`), plus a custom **Bluetooth RFCOMM backend** (`mt610bt`).
+## About
 
-On `aarch64` (Raspberry Pi 4 / Home Assistant OS), the vendor's `x86_64` `raster-mt610` filter runs via `qemu-user-static` with an explicit wrapper—no host `binfmt_misc` configuration is required.
+**CUPS Print Server (MT610)** turns your Home Assistant server into a dedicated, zero-maintenance wireless **AirPrint** and **Bluetooth** print server for the **iDPRT MT610** portable thermal printer (and standard USB CUPS printers).
 
-## Ingress Dashboard (Sidebar UI)
+Built on Debian Bookworm with built-in QEMU user-mode emulation for the vendor's `x86_64` `raster-mt610` filter, it runs cleanly on Raspberry Pi 4 (`aarch64`) and `amd64` Home Assistant OS hosts with no host kernel changes required.
 
-This add-on provides a built-in **MT610 Print Server** dashboard via Home Assistant Ingress (enable **Show in sidebar** on the add-on's Info tab):
+## Features
 
-- **Live status header**: Shows overall server/spooler state (`Online`, `Waiting for Printer`, `Printing`, or `CUPS Offline`) with automatic dark/light theme support.
-- **Summary cards**: Live printer counts, jobs waiting in `/data/spool/`, AirPrint/Avahi health, and CUPS server uptime.
-- **Printer & spool controls**: Print a test page, pause or resume queues, inspect waiting Bluetooth jobs with size and queued time, cancel individual jobs or clear the spool, and jump straight to the raw CUPS `:631` admin interface.
+- 🖨️ **Wireless AirPrint (iOS & macOS)** — Advertises your MT610 over mDNS/Bonjour (`Avahi`) so iPhones, iPads, and Macs print natively with no extra apps.
+- 🔋 **Decoupled Bluetooth Spooler** — Print anytime even when the MT610 is powered off; AirPrint completes immediately, the Bluetooth radio stays idle when empty, and waiting jobs print **exactly once** as soon as you turn the printer on.
+- 📊 **Modern Ingress Dashboard** — Built-in Home Assistant sidebar UI (`MT610 Print Server`) with dark/light mode, live status pills, waiting spool queue, one-click job cancellation, test printing, and queue controls.
+- 🔌 **USB & Bluetooth Support** — Supports both wireless RFCOMM Bluetooth (`mt610bt://`) and direct USB-C printing with the pre-installed `iDPRT MT610` PPD.
+- 📄 **US Imperial & Metric Paper Sizes** — Standard PWG-mapped **US Letter (8.5 × 11 in)** (default), **US Legal (8.5 × 14 in)**, **A4**, **A5**, and square thermal paper sizes so iOS AirPrint displays clean US names instead of millimeters.
 
-## Configuration Options
+## Installation
 
-- `admin_username` / `admin_password`: Credentials for the CUPS admin web UI (defaults: `admin` / `admin`).
-- `bluetooth_mac`: Bluetooth MAC address of your iDPRT MT610 (default: `""`, e.g. `AA:BB:CC:DD:EE:FF`). On startup, the add-on checks BlueZ and marks this device trusted if it is already known, without blocking CUPS startup or scanning.
-- `printer_driver_deb`: Optional `.deb` driver filename in `/config` for other printers.
-
-## Setup (USB)
-
-1. Connect your **iDPRT MT610** printer via USB and start the add-on.
-2. Open the CUPS web interface at `http://homeassistant.local:631` (or `http://<your-ha-ip>:631`).
-3. Go to **Administration** → **Add Printer** and sign in with your configured admin credentials.
-4. Select the detected iDPRT MT610 USB printer, enable **Share This Printer**, and choose the pre-installed **iDPRT MT610** PPD/driver.
-5. Complete the wizard. The shared printer will be advertised on your local network via AirPrint/Bonjour.
-
-## Setup (Bluetooth — `mt610bt://AABBCCDDEEFF`)
-
-1. If you have not already paired the printer with the Raspberry Pi 4's BlueZ stack, pair and trust it once from the host SSH/Terminal add-on:
-   ```sh
-   bluetoothctl
-   power on
-   scan on
-   # Wait until AA:BB:CC:DD:EE:FF appears
-   pair AA:BB:CC:DD:EE:FF
-   trust AA:BB:CC:DD:EE:FF
-   quit
+1. In Home Assistant, navigate to **Settings** → **Apps** → **Install App** → 3-dot menu → **Repositories**, and add:
+   ```text
+   https://github.com/urielmlopez/cups-addon-mt610
    ```
-   (The add-on uses `host_dbus: true` and does **not** run Bluetooth scans, so it will not interfere with Home Assistant's Bluetooth integration.)
-2. Open `http://homeassistant.local:631` → **Administration** → **Add Printer** and sign in.
-3. Under **Local Printers**, select **iDPRT MT610 Bluetooth (`AA:BB:CC:DD:EE:FF`)** — its connection URI will be `mt610bt://AABBCCDDEEFF` (CUPS rejects colons in URI hostnames). (You can also add an optional `?channel=N` suffix if your device uses a non-standard RFCOMM channel; otherwise SDP lookup is attempted with a fallback to channel `1`.)
-4. Give the queue a name (e.g. `MT610_BT`), enable **Share This Printer**, and select the pre-installed **iDPRT MT610** PPD/driver.
-5. Complete the wizard.
+2. Find **CUPS Print Server (MT610)** in the store and click **Install**.
+3. Open the **Configuration** tab and set `bluetooth_mac` to your MT610's Bluetooth MAC address (e.g. `AA:BB:CC:DD:EE:FF`).
+4. Go back to the **Info** tab and click **Start**.
+5. Enable **Show in sidebar** to pin the **MT610 Print Server** dashboard directly to your Home Assistant sidebar.
 
-### Decoupled Bluetooth Spooler & Offline Handling
+## Configuration
 
-Bluetooth printing uses a decoupled spooler architecture:
+### Available Options
 
-1. When you print via AirPrint or CUPS, the `mt610bt` backend writes the filtered raster data once to `/data/spool/<unix_ms>_job<job_id>.bin` (atomically via `.tmp` + rename) and immediately exits `0`—AirPrint finishes right away and CUPS never pauses or retries.
-2. When `bluetooth_mac` is configured, the background worker (`/usr/local/bin/mt610-spooler.py`) checks `/data/spool/*.bin` in FIFO order:
-   - If the spool is empty, it sleeps 2 seconds with **zero Bluetooth traffic**.
-   - If a job is waiting and the MT610 is powered off, it logs once per waiting cycle and retries every 15 seconds.
-   - As soon as the MT610 connects over RFCOMM channel 1, it streams the file once, waits `0.5s` to flush, closes the socket cleanly, and deletes the `.bin` file as soon as `bytes_sent > 0` so the job never prints twice.
-   - Multiple queued jobs pause 2 seconds between prints.
+```yaml
+admin_username: "admin"
+admin_password: "admin"
+bluetooth_mac: "AA:BB:CC:DD:EE:FF"
+printer_driver_deb: ""
+```
 
-## Persistence
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `admin_username` | `"admin"` | Username for the raw CUPS `:631` administration pages. |
+| `admin_password` | `"admin"` | Password for the raw CUPS `:631` administration pages. Set a strong password before exposing to your LAN, or leave empty to disable admin auth. |
+| `bluetooth_mac` | `""` | Bluetooth MAC address of your iDPRT MT610 (e.g. `AA:BB:CC:DD:EE:FF`). Enables `mt610bt://` queue discovery and starts the decoupled Bluetooth spooler worker. |
+| `printer_driver_deb` | `""` | Optional filename of a custom `.deb` printer driver placed in `/config` for additional printers. |
 
-CUPS configuration and PPDs are stored in `/config` (mapped to the add-on's persistent `app_config` folder) and survive restarts and updates.
+## Getting Started
+
+1. Open **MT610 Print Server** from the Home Assistant sidebar (or click **Open Web UI** to access raw CUPS on port `631`).
+2. Verify your Bluetooth queue (e.g. `iDPRT_Letter` using `mt610bt://AABBCCDDEEFF` and the pre-installed **iDPRT MT610** PPD) shows **Idle** and **AirPrint**.
+   - *First-time queue setup:* Click **Open Raw CUPS :631** → **Administration** → **Add Printer**, select **iDPRT MT610 Bluetooth (`AA:BB:CC:DD:EE:FF`)**, enable **Share This Printer**, and pick the **iDPRT MT610** driver.
+3. Click **Print Test Page** from the dashboard—or open any document/photo on your iPhone or Mac, tap **Print**, select your MT610 printer, and choose **Letter** (or **Legal** / **A4**).
+4. If the MT610 is powered off, the job appears under **Spool Queue** and prints automatically the next time you power the printer on.
+
+## Data Storage
+
+- **`/config` (`app_config`)** — Persists CUPS configuration (`cupsd.conf`, `printers.conf`), SSL certificates, and queue PPDs (`/config/ppd/`) across restarts and updates.
+- **`/data/spool`** — Stores waiting rasterized Bluetooth print jobs (`.bin`) and their dashboard metadata sidecars (`.json`) until delivered to the MT610 or cancelled from the Ingress UI.
+
+## Documentation & Support
+
+- **GitHub Repository:** [urielmlopez/cups-addon-mt610](https://github.com/urielmlopez/cups-addon-mt610)
+- **Bug Reports & Feature Requests:** [GitHub Issues](https://github.com/urielmlopez/cups-addon-mt610/issues)
+- **Release Notes:** [CHANGELOG.md](https://github.com/urielmlopez/cups-addon-mt610/blob/main/CHANGELOG.md)
+
+## License
+
+This project is licensed under the **Apache License 2.0**. See the [LICENSE](https://github.com/urielmlopez/cups-addon-mt610/blob/main/LICENSE) file in the repository for full details.
