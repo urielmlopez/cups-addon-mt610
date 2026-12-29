@@ -110,6 +110,7 @@ Browsing Yes
 BrowseLocalProtocols dnssd
 DefaultShared Yes
 PreserveJobHistory No
+ErrorPolicy abort-job
 JobRetryLimit 1
 JobRetryInterval 15
 
@@ -471,10 +472,11 @@ fi
     if lpstat -r 2>/dev/null | grep -q "scheduler is running"; then
         while IFS= read -r queue; do
             [ -n "$queue" ] || continue
-            echo "Enabling and sharing Bluetooth queue '${queue}'..."
+            echo "Enabling, sharing, and setting abort-job policy on Bluetooth queue '${queue}'..."
             cupsaccept "$queue" || true
             cupsenable "$queue" || true
             lpadmin -p "$queue" -o printer-is-shared=true || true
+            lpadmin -p "$queue" -o printer-error-policy=abort-job || true
         done < <(lpstat -v 2>/dev/null | awk '/mt610bt:\/\// { sub(/:$/, "", $3); print $3 }')
     fi
 ) &
