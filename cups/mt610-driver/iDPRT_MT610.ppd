@@ -52,10 +52,10 @@
 *OpenUI *PageSize/PageSize: PickOne
 *OrderDependency: 10 AnySetup *PageSize
 *DefaultPageSize: Letter
-*PageSize A4/A4 (8.3 x 11.7 in): "<</PageSize[577 841]/ImagingBBox null>>setpagedevice"
-*PageSize Letter/US Letter (8.5 x 11 in): "<</PageSize[594 791]/ImagingBBox null>>setpagedevice"
+*PageSize A4/A4 (8.3 x 11.7 in): "<</PageSize[595 842]/ImagingBBox null>>setpagedevice"
+*PageSize Letter/US Letter (8.5 x 11 in): "<</PageSize[612 792]/ImagingBBox null>>setpagedevice"
 *PageSize Legal/US Legal (8.5 x 14 in): "<</PageSize[612 1008]/ImagingBBox null>>setpagedevice"
-*PageSize A5/A5 (5.8 x 8.3 in): "<</PageSize[402 594]/ImagingBBox null>>setpagedevice"
+*PageSize A5/A5 (5.8 x 8.3 in): "<</PageSize[420 595]/ImagingBBox null>>setpagedevice"
 *PageSize w110h110/4.3 x 4.3 in: "<</PageSize[294 311]/ImagingBBox null>>setpagedevice"
 *PageSize w200h200/8 x 8 in: "<</PageSize[549 566]/ImagingBBox null>>setpagedevice"
 *PageSize w150h150/6 x 6 in: "<</PageSize[408 424]/ImagingBBox null>>setpagedevice"
@@ -65,10 +65,10 @@
 *OpenUI *PageRegion/Media Size: PickOne
 *OrderDependency: 10 AnySetup *PageRegion
 *DefaultPageRegion: Letter
-*PageRegion A4/A4 (8.3 x 11.7 in): "<</PageSize[577 841]/ImagingBBox null>>setpagedevice"
-*PageRegion Letter/US Letter (8.5 x 11 in): "<</PageSize[594 791]/ImagingBBox null>>setpagedevice"
+*PageRegion A4/A4 (8.3 x 11.7 in): "<</PageSize[595 842]/ImagingBBox null>>setpagedevice"
+*PageRegion Letter/US Letter (8.5 x 11 in): "<</PageSize[612 792]/ImagingBBox null>>setpagedevice"
 *PageRegion Legal/US Legal (8.5 x 14 in): "<</PageSize[612 1008]/ImagingBBox null>>setpagedevice"
-*PageRegion A5/A5 (5.8 x 8.3 in): "<</PageSize[402 594]/ImagingBBox null>>setpagedevice"
+*PageRegion A5/A5 (5.8 x 8.3 in): "<</PageSize[420 595]/ImagingBBox null>>setpagedevice"
 *PageRegion w110h110/4.3 x 4.3 in: "<</PageSize[294 311]/ImagingBBox null>>setpagedevice"
 *PageRegion w200h200/8 x 8 in: "<</PageSize[549 566]/ImagingBBox null>>setpagedevice"
 *PageRegion w150h150/6 x 6 in: "<</PageSize[408 424]/ImagingBBox null>>setpagedevice"
@@ -76,19 +76,19 @@
 *CloseUI: *PageRegion
 
 *DefaultImageableArea: Letter
-*ImageableArea A4/A4 (8.3 x 11.7 in): "0 0 577 841"
-*ImageableArea Letter/US Letter (8.5 x 11 in): "0 0 594 791"
-*ImageableArea Legal/US Legal (8.5 x 14 in): "0 0 612 1008"
-*ImageableArea A5/A5 (5.8 x 8.3 in): "0 0 402 594"
+*ImageableArea A4/A4 (8.3 x 11.7 in): "9 0 586 842"
+*ImageableArea Letter/US Letter (8.5 x 11 in): "9 0 603 792"
+*ImageableArea Legal/US Legal (8.5 x 14 in): "9 0 603 1008"
+*ImageableArea A5/A5 (5.8 x 8.3 in): "9 0 411 595"
 *ImageableArea w110h110/4.3 x 4.3 in: "0 0 294 311"
 *ImageableArea w200h200/8 x 8 in: "0 0 549 566"
 *ImageableArea w150h150/6 x 6 in: "0 0 408 424"
 *ImageableArea w100h100/4 x 4 in: "0 0 266 283"
 *DefaultPaperDimension: Letter
-*PaperDimension A4/A4 (8.3 x 11.7 in): "577 841"
-*PaperDimension Letter/US Letter (8.5 x 11 in): "594 791"
+*PaperDimension A4/A4 (8.3 x 11.7 in): "595 842"
+*PaperDimension Letter/US Letter (8.5 x 11 in): "612 792"
 *PaperDimension Legal/US Legal (8.5 x 14 in): "612 1008"
-*PaperDimension A5/A5 (5.8 x 8.3 in): "402 594"
+*PaperDimension A5/A5 (5.8 x 8.3 in): "420 595"
 *PaperDimension w110h110/4.3 x 4.3 in: "294 311"
 *PaperDimension w200h200/8 x 8 in: "549 566"
 *PaperDimension w150h150/6 x 6 in: "408 424"
