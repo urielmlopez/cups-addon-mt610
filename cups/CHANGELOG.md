@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.5.6] — 2026-12-29
+
+- Tune Bluetooth presence monitor (`mt610-bt-monitor.py`) for Raspberry Pi 4:
+  increase RFCOMM connect timeout from `3s` to `8s` and polling interval from
+  `15s` to `20s`.
+- Discover and cache the MT610's actual SPP RFCOMM channel via
+  `sdptool search --bdaddr <MAC> SP` (6s timeout, falling back to channel `1`),
+  log the probed channel, and log offline probe errors whenever the reason
+  changes or every 5 minutes.
+- Clean up stale `/etc/avahi/services/AirPrint-*.service` files and reset
+  `/run/avahi-daemon/{pid,socket}` before starting `avahi-daemon` so deleted
+  queues disappear from AirPrint discovery.
+- Refresh cached `iDPRT MT610` PPDs in `/config/ppd/*.ppd` from
+  `/usr/share/cups/model/iDPRT_MT610.ppd` on startup so existing queues (such
+  as `iDPRT_Letter`) immediately show US Imperial paper sizes and US Legal.
+
 ## [1.5.5] — 2026-12-29
 
 - Fix Bluetooth presence detection in `mt610-bt-monitor.py`: replace

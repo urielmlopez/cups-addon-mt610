@@ -426,18 +426,38 @@ else
     done
 fi
 
-if [ ! -S /run/avahi-daemon/socket ]; then
-    rm -f /run/avahi-daemon/pid
-    if avahi-daemon --daemonize --no-rlimits; then
-        echo "Avahi started."
-    else
-        echo "Warning: avahi-daemon failed (exit $?); AirPrint discovery may not work."
-    fi
+# Remove any leftover static AirPrint service files so only active, shared
+# CUPS queues are advertised via native DNS-SD (BrowseLocalProtocols dnssd).
+rm -f /etc/avahi/services/AirPrint-*.service
+
+# Ensure Avahi starts fresh with no stale cached socket/PID registrations.
+rm -f /run/avahi-daemon/pid /run/avahi-daemon/socket
+if avahi-daemon --daemonize --no-rlimits; then
+    echo "Avahi started."
+else
+    echo "Warning: avahi-daemon failed (exit $?); AirPrint discovery may not work."
 fi
 for _ in $(seq 1 25); do
     [ -S /run/avahi-daemon/socket ] && break
     sleep 0.2
 done
+
+# Refresh any cached iDPRT MT610 PPDs in /config/ppd/ so existing queues pick
+# up the updated US Imperial paper size labels and US Legal size on upgrade.
+MT610_PPD_SRC="/usr/share/cups/model/iDPRT_MT610.ppd"
+if [ -f "$MT610_PPD_SRC" ] && [ -d "$CONFIG_DIR/ppd" ]; then
+    for cached_ppd in "$CONFIG_DIR/ppd/"*.ppd; do
+        [ -f "$cached_ppd" ] || continue
+        if grep -qE 'iDPRT MT610|PCFileName:.*"iDPRT_MT610\.ppd"' "$cached_ppd"; then
+            if ! cmp -s "$MT610_PPD_SRC" "$cached_ppd"; then
+                cp "$MT610_PPD_SRC" "$cached_ppd"
+                chown root:lp "$cached_ppd"
+                chmod 644 "$cached_ppd"
+                echo "Refreshed cached iDPRT MT610 PPD: $cached_ppd"
+            fi
+        fi
+    done
+fi
 
 # Start lightweight Bluetooth presence monitor in the background if configured
 BT_MAC=$(jq -r '.bluetooth_mac // empty' /data/options.json 2>/dev/null || true)
