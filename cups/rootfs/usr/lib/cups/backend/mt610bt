@@ -3,6 +3,8 @@
 
 URI format:
     mt610bt://<MAC_ADDRESS>[?channel=<N> | /<N>]
+    (Use colon-free hex for CUPS compatibility, e.g. mt610bt://AABBCCDDEEFF;
+    hyphens and colons are also accepted when parsed.)
 
 Uses Python's built-in socket.AF_BLUETOOTH / BTPROTO_RFCOMM support (no pybluez).
 """
@@ -35,7 +37,7 @@ RETRY_BACKOFF_S = 5
 SPOOLED_MAX_BYTES = 4 * 1024 * 1024
 OPTIONS_PATH = "/data/options.json"
 
-MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+MAC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
 CHANNEL_RE = re.compile(r"Channel:\s*(\d+)", re.IGNORECASE)
 
 _stop_event = threading.Event()
@@ -52,9 +54,9 @@ def log(msg: str) -> None:
 
 
 def normalize_mac(raw: str) -> str | None:
-    candidate = raw.strip().upper()
-    if MAC_RE.match(candidate):
-        return candidate
+    compact = raw.strip().replace(":", "").replace("-", "").upper()
+    if MAC_HEX_RE.match(compact):
+        return ":".join(compact[i:i + 2] for i in range(0, 12, 2))
     return None
 
 
@@ -80,7 +82,7 @@ def parse_device_uri(uri: str) -> tuple[str, int | None]:
     if parsed.scheme.lower() != "mt610bt":
         raise ValueError(f"Unsupported URI scheme in '{uri}' (expected mt610bt://)")
 
-    # Preserve MAC colons: urlparse().netloc holds "AA:BB:CC:DD:EE:FF"
+    # Accepts colon-free (AABBCCDDEEFF), hyphenated, or colon-separated MACs
     mac_raw = parsed.netloc
     mac = normalize_mac(mac_raw)
     if not mac:
@@ -147,7 +149,8 @@ def discovery() -> int:
     mac = load_configured_mac()
     if not mac:
         return CUPS_BACKEND_OK
-    print(f'direct mt610bt://{mac} "iDPRT MT610" "iDPRT MT610 Bluetooth ({mac})" "MFG:iDPRT;MDL:MT610;"')
+    uri_mac = mac.replace(":", "")
+    print(f'direct mt610bt://{uri_mac} "iDPRT MT610" "iDPRT MT610 Bluetooth ({mac})" "MFG:iDPRT;MDL:MT610;"')
     return CUPS_BACKEND_OK
 
 

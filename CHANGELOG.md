@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.5.1] — 2026-12-29
+
+- Fix `Bad device-uri` error when adding the Bluetooth printer in CUPS:
+  output colon-free MAC hostnames (e.g. `mt610bt://AABBCCDDEEFF`) during
+  discovery in `/usr/lib/cups/backend/mt610bt` so `httpSeparateURI()` accepts
+  them, while keeping the colon-formatted MAC in the description.
+- Accept colon-free, hyphenated, and colon-separated MACs in
+  `parse_device_uri()`, normalizing back to `XX:XX:XX:XX:XX:XX` for `sdptool`
+  and `socket.AF_BLUETOOTH`.
+- Update `cups/DOCS.md` to document the colon-free URI format.
+- Update `iDPRT_MT610.ppd` page size labels to US Imperial names (preserving
+  underlying keys and dimensions) and add `Legal/US Legal (8.5 x 14 in)`
+  (`612 x 1008` pt).
+
 ## [1.5.0] — 2026-12-29
 
 - Add wireless Bluetooth RFCOMM printing support for the iDPRT MT610:
