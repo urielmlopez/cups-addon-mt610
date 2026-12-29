@@ -6,11 +6,12 @@ active print job holds /run/mt610bt.lock) and toggles AirPrint sharing and
 enable/disable state on all mt610bt:// CUPS queues:
 
 - ONLINE (first successful probe):
-    lpadmin -p <queue> -o printer-is-shared=true
     cupsaccept <queue>
     cupsenable <queue>
+    lpadmin -p <queue> -o printer-is-shared=true
 - OFFLINE (2 consecutive failed probes, ~30s debounce):
     lpadmin -p <queue> -o printer-is-shared=false
+    cupsreject -r "Printer is powered off / disconnected" <queue>
     cupsdisable -r "Printer is powered off / disconnected" <queue>
 """
 
@@ -239,11 +240,12 @@ def run_cmd(cmd: list[str]) -> bool:
 def apply_queue_state(queues: list[str], online: bool) -> None:
     for queue in queues:
         if online:
-            run_cmd(["lpadmin", "-p", queue, "-o", "printer-is-shared=true"])
             run_cmd(["cupsaccept", queue])
             run_cmd(["cupsenable", queue])
+            run_cmd(["lpadmin", "-p", queue, "-o", "printer-is-shared=true"])
         else:
             run_cmd(["lpadmin", "-p", queue, "-o", "printer-is-shared=false"])
+            run_cmd(["cupsreject", "-r", "Printer is powered off / disconnected", queue])
             run_cmd(["cupsdisable", "-r", "Printer is powered off / disconnected", queue])
 
 

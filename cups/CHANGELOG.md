@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.5.4] — 2026-12-29
+
+- Reject new jobs while the Bluetooth printer is offline: `mt610-bt-monitor.py`
+  now runs `cupsreject -r "Printer is powered off / disconnected" <queue>`
+  alongside `cupsdisable` and `printer-is-shared=false` so clients with cached
+  AirPrint entries cannot submit jobs to a powered-off printer.
+- Order online recovery as `cupsaccept` → `cupsenable` →
+  `printer-is-shared=true` so any waiting jobs resume immediately (polling is
+  gated strictly on `/run/mt610bt.lock` PID liveness, never `lpstat -o`).
+- Fix CUPS web UI `Unauthorized` / `Basic authentication is not enabled.` on
+  admin actions (e.g. Resume Printer) by setting `DefaultAuthType Basic` in the
+  managed `cupsd.conf` block alongside `DefaultEncryption Never`.
+
 ## [1.5.3] — 2026-12-29
 
 - Add lightweight Bluetooth presence monitor (`/usr/local/bin/mt610-bt-monitor.py`)

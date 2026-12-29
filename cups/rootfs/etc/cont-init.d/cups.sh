@@ -103,7 +103,7 @@ Port 631
 Listen /run/cups/cups.sock
 
 WebInterface Yes
-DefaultAuthType None
+DefaultAuthType Basic
 DefaultEncryption Never
 SystemGroup lpadmin
 Browsing Yes
