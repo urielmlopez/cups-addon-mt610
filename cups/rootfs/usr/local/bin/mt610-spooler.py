@@ -44,6 +44,7 @@ except ImportError:
     NiimbotRFCOMMClient = None
 
 OPTIONS_PATH = "/data/options.json"
+SETTINGS_PATH = "/config/printer_settings.json"
 SPOOL_DIR = "/data/spool"
 STATUS_PATH = "/run/mt610-spooler-status.json"
 PID_PATH = "/run/mt610-spooler.pid"
@@ -54,6 +55,7 @@ RECENT_WINDOW_S = 120
 DEFAULT_CHANNEL = 1
 CONNECT_TIMEOUT_S = 12
 SEND_TIMEOUT_S = 60
+NIIMBOT_IO_TIMEOUT_S = 5.0
 SDP_TIMEOUT_S = 8
 POST_SDP_SETTLE_S = 0.5
 ECONNRESET_RETRY_DELAY_S = 1.0
@@ -478,17 +480,48 @@ def stream_file(sock: socket.socket, path: str) -> tuple[int, Exception | None]:
     return bytes_sent, None
 
 
-def stream_niimbot_png(sock: socket.socket, path: str, model: str) -> tuple[int, Exception | None]:
+def load_printer_settings(queue: str | None) -> dict:
+    if not queue:
+        return {}
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get(queue), dict):
+            return data[queue]
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def stream_niimbot_png(
+    sock: socket.socket, path: str, model: str, queue: str | None = None
+) -> tuple[int, Exception | None]:
     """Stream a rendered monochrome PNG label to a NIIMBOT B1 or D110 printer."""
     if NiimbotRFCOMMClient is None:
         return 0, RuntimeError("niimbot_client module not available")
     from PIL import Image
 
-    client = NiimbotRFCOMMClient(sock, model=model)
+    settings = load_printer_settings(queue)
+    spec = MODEL_SPECS.get(model, {})
+    raw_darkness = settings.get("darkness")
+    try:
+        density = int(raw_darkness) if raw_darkness is not None else int(spec.get("density", 3))
+    except (TypeError, ValueError):
+        density = int(spec.get("density", 3))
+
+    client = NiimbotRFCOMMClient(sock, model=model, log_fn=log, io_timeout=NIIMBOT_IO_TIMEOUT_S)
     try:
         with Image.open(path) as img:
-            client.print_image(img)
+            log(
+                f"Sending NIIMBOT {model.upper()} label ({img.width}x{img.height}, "
+                f"density={density}, protocol={client.protocol}, io_timeout={NIIMBOT_IO_TIMEOUT_S:.1f}s)..."
+            )
+            client.print_image(img, density=density)
     except (OSError, TimeoutError, Exception) as exc:
+        log(
+            f"Warning: NIIMBOT {model.upper()} error at step={client.last_step} "
+            f"(rows_sent={client.rows_sent}/{client.rows_total}, bytes_sent={client.bytes_sent}): {exc}"
+        )
         return client.bytes_sent, exc
     return client.bytes_sent, None
 
@@ -663,10 +696,12 @@ def process_job(
     bytes_sent = 0
     send_exc: Exception | None = None
     try:
-        sock.settimeout(SEND_TIMEOUT_S)
         if model in ("b1", "d110"):
-            bytes_sent, send_exc = stream_niimbot_png(sock, path, model)
+            sock.settimeout(NIIMBOT_IO_TIMEOUT_S)
+            queue_name = str(job_meta.get("queue") or ("NIIMBOT_B1" if model == "b1" else "NIIMBOT_D110"))
+            bytes_sent, send_exc = stream_niimbot_png(sock, path, model, queue=queue_name)
         else:
+            sock.settimeout(SEND_TIMEOUT_S)
             bytes_sent, send_exc = stream_file(sock, path)
 
         if send_exc is None and bytes_sent > 0:

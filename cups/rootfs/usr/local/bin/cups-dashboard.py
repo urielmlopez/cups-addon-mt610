@@ -20,11 +20,13 @@ LISTEN_HOST = "0.0.0.0"
 LISTEN_PORT = 8099
 SPOOL_DIR = "/data/spool"
 OPTIONS_PATH = "/data/options.json"
+SETTINGS_PATH = "/config/printer_settings.json"
 SPOOLER_STATUS_PATH = "/run/mt610-spooler-status.json"
 SPOOLER_PID_PATH = "/run/mt610-spooler.pid"
 HOST_DBUS_SOCKET = "/run/dbus/system_bus_socket"
 AVAHI_SOCKET = "/run/avahi-daemon/socket"
 PPD_DIR = "/config/ppd"
+PREVIEW_PREFIX = "/run/last_preview_"
 TESTPRINT_CANDIDATES = (
     "/usr/share/cups/data/testprint",
     "/usr/share/cups/data/default-testpage.pdf",
@@ -283,16 +285,217 @@ def get_printers() -> list[dict]:
             if m and m.group(1) in printers:
                 printers[m.group(1)]["accepting"] = m.group(2).lower() == "accepting"
 
+    saved_all = load_all_printer_settings()
     for name, entry in printers.items():
         rc_o, out_o, _ = run_cmd(["lpoptions", "-p", name])
         if rc_o == 0:
             opts = parse_lpoptions(out_o)
             entry["shared"] = opts.get("printer-is-shared", "false").lower() == "true"
             entry["default_media"] = opts.get("media") or opts.get("PageSize")
+            if opts.get("printer-info"):
+                entry["display_name"] = opts["printer-info"]
+        saved = saved_all.get(name) if isinstance(saved_all.get(name), dict) else {}
+        if saved.get("display_name"):
+            entry["display_name"] = str(saved["display_name"])
+        else:
+            entry.setdefault("display_name", name)
+        if saved.get("paper_size"):
+            entry["default_media"] = str(saved["paper_size"])
         if not entry["default_media"]:
             entry["default_media"] = read_ppd_default_media(name) or "Letter"
+        entry["has_preview"] = os.path.isfile(f"{PREVIEW_PREFIX}{name}.png")
 
     return [printers[k] for k in sorted(printers.keys())]
+
+
+def load_all_printer_settings() -> dict:
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_printer_settings(printer_name: str, entry: dict) -> tuple[bool, str]:
+    all_settings = load_all_printer_settings()
+    all_settings[printer_name] = entry
+    tmp_path = f"{SETTINGS_PATH}.tmp"
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(all_settings, fh, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, SETTINGS_PATH)
+        return True, ""
+    except OSError as exc:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        return False, str(exc)
+
+
+def _ppd_page_size_labels(printer_name: str) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    ppd_path = os.path.join(PPD_DIR, f"{printer_name}.ppd")
+    try:
+        with open(ppd_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"^\*PageSize\s+([^/\s]+)/([^:]+):", line)
+                if m:
+                    labels[m.group(1)] = m.group(2).strip()
+    except OSError:
+        pass
+    return labels
+
+
+def get_available_paper_sizes(printer_name: str) -> list[dict]:
+    labels = _ppd_page_size_labels(printer_name)
+    sizes: list[dict] = []
+    seen: set[str] = set()
+    rc, out, _ = run_cmd(["lpoptions", "-p", printer_name, "-l"])
+    if rc == 0:
+        for line in out.splitlines():
+            if not line.startswith("PageSize/"):
+                continue
+            _, rest = line.split(":", 1)
+            for token in rest.strip().split():
+                key = token.lstrip("*")
+                if key and key not in seen and not key.startswith("Custom."):
+                    seen.add(key)
+                    sizes.append({"value": key, "label": labels.get(key, key)})
+    if not sizes and labels:
+        for key, lbl in labels.items():
+            sizes.append({"value": key, "label": lbl})
+    return sizes
+
+
+def _printer_limits(printer_info: dict) -> tuple[bool, int, int, int]:
+    """Return (is_niimbot, min_darkness, max_darkness, default_darkness)."""
+    uri_low = str(printer_info.get("uri") or "").lower()
+    if uri_low.startswith("niimbotbt://d110/"):
+        return True, 1, 3, 2
+    if uri_low.startswith("niimbotbt://b1/"):
+        return True, 1, 5, 3
+    return False, 1, 5, 3
+
+
+def get_printer_settings_payload(raw_name: str) -> tuple[bool, dict, int]:
+    name = validate_printer_name(raw_name)
+    if not name:
+        return False, {"error": "Unknown printer queue"}, HTTPStatus.NOT_FOUND
+
+    printers = {p["name"]: p for p in get_printers()}
+    info = printers[name]
+    saved = load_all_printer_settings().get(name) or {}
+    is_niimbot, min_dark, max_dark, def_dark = _printer_limits(info)
+    paper_sizes = get_available_paper_sizes(name)
+
+    try:
+        darkness = int(saved.get("darkness") if saved.get("darkness") is not None else def_dark)
+    except (TypeError, ValueError):
+        darkness = def_dark
+    darkness = max(min_dark, min(max_dark, darkness))
+
+    try:
+        rotation = int(saved.get("rotation") or 0)
+    except (TypeError, ValueError):
+        rotation = 0
+    if rotation not in (0, 90, 180, 270):
+        rotation = 0
+
+    return True, {
+        "printer": name,
+        "printer_model": info.get("printer_model") or "",
+        "is_niimbot": is_niimbot,
+        "settings": {
+            "display_name": str(saved.get("display_name") or info.get("display_name") or name),
+            "paper_size": str(saved.get("paper_size") or info.get("default_media") or ""),
+            "darkness": darkness,
+            "rotation": rotation,
+        },
+        "limits": {
+            "min_darkness": min_dark,
+            "max_darkness": max_dark,
+        },
+        "paper_sizes": paper_sizes,
+        "has_preview": os.path.isfile(f"{PREVIEW_PREFIX}{name}.png"),
+    }, HTTPStatus.OK
+
+
+def update_printer_settings(raw_name: str, body: dict) -> tuple[bool, dict, int]:
+    name = validate_printer_name(raw_name)
+    if not name:
+        return False, {"error": "Unknown printer queue"}, HTTPStatus.NOT_FOUND
+
+    printers = {p["name"]: p for p in get_printers()}
+    info = printers[name]
+    is_niimbot, min_dark, max_dark, def_dark = _printer_limits(info)
+
+    display_name = str(body.get("display_name") or "").strip()[:80]
+    paper_size = str(body.get("paper_size") or "").strip()
+    if paper_size and not re.match(r"^[A-Za-z0-9_.-]+$", paper_size):
+        return False, {"error": "Invalid paper size value"}, HTTPStatus.BAD_REQUEST
+
+    try:
+        darkness = int(body.get("darkness") if body.get("darkness") is not None else def_dark)
+    except (TypeError, ValueError):
+        darkness = def_dark
+    darkness = max(min_dark, min(max_dark, darkness))
+
+    try:
+        rotation = int(body.get("rotation") or 0)
+    except (TypeError, ValueError):
+        rotation = 0
+    if rotation not in (0, 90, 180, 270):
+        return False, {"error": "Rotation must be 0, 90, 180, or 270"}, HTTPStatus.BAD_REQUEST
+
+    entry = {
+        "display_name": display_name or name,
+        "paper_size": paper_size,
+        "darkness": darkness,
+        "rotation": rotation if is_niimbot else 0,
+    }
+    ok, err = save_printer_settings(name, entry)
+    if not ok:
+        return False, {"error": f"Failed to save settings: {err}"}, HTTPStatus.INTERNAL_SERVER_ERROR
+
+    # Apply display_name and paper_size immediately to CUPS via lpadmin
+    lp_cmd = ["lpadmin", "-p", name]
+    if entry["display_name"]:
+        lp_cmd.extend(["-D", entry["display_name"]])
+    if entry["paper_size"]:
+        lp_cmd.extend(["-o", f"media-default={entry['paper_size']}", "-o", f"PageSize={entry['paper_size']}"])
+    rc, _, lp_err = run_cmd(lp_cmd)
+    if rc != 0:
+        return False, {
+            "error": f"Saved settings, but lpadmin failed: {lp_err.strip()}",
+            "settings": entry,
+        }, HTTPStatus.INTERNAL_SERVER_ERROR
+
+    return True, {
+        "ok": True,
+        "printer": name,
+        "settings": entry,
+        "message": f"Saved settings for {entry['display_name']}",
+    }, HTTPStatus.OK
+
+
+def read_printer_preview(raw_name: str) -> tuple[bytes | None, int]:
+    name = unquote(raw_name).strip()
+    if not SAFE_PRINTER_RE.match(name):
+        return None, HTTPStatus.BAD_REQUEST
+    path = f"{PREVIEW_PREFIX}{name}.png"
+    real_path = os.path.realpath(path)
+    if not real_path.startswith(os.path.realpath("/run") + os.sep) or not os.path.isfile(real_path):
+        return None, HTTPStatus.NOT_FOUND
+    try:
+        with open(real_path, "rb") as fh:
+            return fh.read(), HTTPStatus.OK
+    except OSError:
+        return None, HTTPStatus.NOT_FOUND
 
 
 def build_status() -> dict:
@@ -970,6 +1173,77 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .toast.show { opacity: 1; transform: translateY(0); }
   .toast.error { background: var(--red); color: #fff; }
 
+  /* Settings Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.58);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+    z-index: 90;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    width: 100%;
+    max-width: 480px;
+    max-height: 92vh;
+    overflow-y: auto;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+    padding: 22px;
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 16px;
+  }
+  .modal-title { margin: 0; font-size: 1.08rem; font-weight: 700; }
+  .form-group { margin-bottom: 14px; }
+  .form-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin-bottom: 6px;
+  }
+  .form-input, .form-select {
+    width: 100%;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 0.9rem;
+    font-family: inherit;
+  }
+  .form-range { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .preview-box {
+    margin-top: 8px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: #ffffff;
+    padding: 10px;
+    text-align: center;
+  }
+  .preview-box img {
+    max-width: 100%;
+    max-height: 180px;
+    object-fit: contain;
+    image-rendering: pixelated;
+  }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 18px;
+  }
+
   @media (max-width: 900px) {
     .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .nav-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1104,6 +1378,51 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<!-- Printer Settings Modal -->
+<div class="modal-backdrop" id="settingsBackdrop" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 class="modal-title" id="settingsTitle">Printer Settings</h3>
+      <button class="icon-btn" id="settingsCloseBtn" aria-label="Close settings">&times;</button>
+    </div>
+    <form id="settingsForm">
+      <input type="hidden" id="setQueueName" />
+      <div class="form-group">
+        <label class="form-label" for="setDisplayName"><span>Display Name</span></label>
+        <input class="form-input" id="setDisplayName" type="text" maxlength="80" placeholder="Friendly AirPrint name" />
+      </div>
+      <div class="form-group">
+        <label class="form-label" for="setPaperSize"><span>Default Paper / Label Size</span></label>
+        <select class="form-select" id="setPaperSize"></select>
+      </div>
+      <div class="form-group">
+        <label class="form-label" for="setDarkness">
+          <span>Darkness / Density</span>
+          <span id="setDarknessVal" style="color:var(--text);font-weight:700;">3</span>
+        </label>
+        <input class="form-range" id="setDarkness" type="range" min="1" max="5" step="1" value="3" />
+      </div>
+      <div class="form-group" id="setRotationGroup" style="display:none;">
+        <label class="form-label" for="setRotation"><span>Label Rotation</span></label>
+        <select class="form-select" id="setRotation">
+          <option value="0">0&deg; (Auto)</option>
+          <option value="90">90&deg; Clockwise</option>
+          <option value="180">180&deg;</option>
+          <option value="270">270&deg; Clockwise</option>
+        </select>
+      </div>
+      <div class="form-group" id="setPreviewGroup" style="display:none;">
+        <div class="form-label"><span>Last Rendered Preview</span></div>
+        <div class="preview-box"><img id="setPreviewImg" alt="Last rendered label preview" /></div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="settingsCancelBtn">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="settingsSaveBtn">Save</button>
+      </div>
+    </form>
+  </div>
+</div>
 
 <script>
 (() => {
@@ -1261,12 +1580,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
       const stateCls = p.state === "disabled" ? "disabled" : (p.state === "printing" ? "printing" : "idle");
       const stateLabel = p.state === "disabled" ? "Paused" : (p.state === "printing" ? "Printing" : "Idle");
       const toggleLabel = p.state === "disabled" ? "Resume" : "Pause";
+      const displayTitle = p.display_name && p.display_name !== p.name ? p.display_name : p.name;
       return `
         <div class="printer-card">
           <div class="printer-top">
             <div>
-              <h3 class="printer-name">${esc(p.name)}</h3>
-              <div class="printer-uri">${esc(p.uri)}</div>
+              <h3 class="printer-name">${esc(displayTitle)}</h3>
+              <div class="printer-uri">${esc(p.name)} · ${esc(p.uri)}</div>
             </div>
             <div class="badges">
               <span class="badge ${stateCls}">${stateLabel}</span>
@@ -1282,6 +1602,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <div class="printer-actions">
             <button class="btn btn-sm btn-primary" data-action="test" data-printer="${esc(p.name)}">Print Test Page</button>
             <button class="btn btn-sm" data-action="toggle" data-printer="${esc(p.name)}">${toggleLabel}</button>
+            <button class="btn btn-sm" data-action="settings" data-printer="${esc(p.name)}" title="Printer settings">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"></path></svg>
+              Settings
+            </button>
           </div>
         </div>
       `;
@@ -1389,11 +1713,95 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
   });
 
+  // Settings modal logic
+  const settingsBackdrop = document.getElementById("settingsBackdrop");
+  const setDarkness = document.getElementById("setDarkness");
+  const setDarknessVal = document.getElementById("setDarknessVal");
+  setDarkness.addEventListener("input", () => { setDarknessVal.textContent = setDarkness.value; });
+
+  function closeSettings() {
+    settingsBackdrop.classList.remove("open");
+  }
+  document.getElementById("settingsCloseBtn").addEventListener("click", closeSettings);
+  document.getElementById("settingsCancelBtn").addEventListener("click", closeSettings);
+  settingsBackdrop.addEventListener("click", (ev) => {
+    if (ev.target === settingsBackdrop) closeSettings();
+  });
+
+  async function openSettingsModal(printer) {
+    try {
+      const data = await apiFetch(`api/printers/${encodeURIComponent(printer)}/settings`);
+      document.getElementById("settingsTitle").textContent = `Settings — ${data.printer_model || printer}`;
+      document.getElementById("setQueueName").value = printer;
+      document.getElementById("setDisplayName").value = data.settings.display_name || printer;
+
+      const paperSelect = document.getElementById("setPaperSize");
+      const sizes = data.paper_sizes || [];
+      paperSelect.innerHTML = sizes.length
+        ? sizes.map(s => `<option value="${esc(s.value)}">${esc(s.label)}</option>`).join("")
+        : `<option value="${esc(data.settings.paper_size || "Letter")}">${esc(data.settings.paper_size || "Letter")}</option>`;
+      if (data.settings.paper_size) {
+        paperSelect.value = data.settings.paper_size;
+      }
+
+      setDarkness.min = String(data.limits?.min_darkness ?? 1);
+      setDarkness.max = String(data.limits?.max_darkness ?? 5);
+      setDarkness.value = String(data.settings.darkness ?? 3);
+      setDarknessVal.textContent = setDarkness.value;
+
+      const rotGroup = document.getElementById("setRotationGroup");
+      rotGroup.style.display = data.is_niimbot ? "block" : "none";
+      document.getElementById("setRotation").value = String(data.settings.rotation ?? 0);
+
+      const prevGroup = document.getElementById("setPreviewGroup");
+      if (data.has_preview) {
+        prevGroup.style.display = "block";
+        document.getElementById("setPreviewImg").src = `./api/printers/${encodeURIComponent(printer)}/preview?t=${Date.now()}`;
+      } else {
+        prevGroup.style.display = "none";
+      }
+
+      settingsBackdrop.classList.add("open");
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  document.getElementById("settingsForm").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const printer = document.getElementById("setQueueName").value;
+    const saveBtn = document.getElementById("settingsSaveBtn");
+    saveBtn.disabled = true;
+    try {
+      const res = await apiFetch(`api/printers/${encodeURIComponent(printer)}/settings`, {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          display_name: document.getElementById("setDisplayName").value,
+          paper_size: document.getElementById("setPaperSize").value,
+          darkness: Number(setDarkness.value),
+          rotation: Number(document.getElementById("setRotation").value),
+        }),
+      });
+      showToast(res.message || "Settings saved");
+      closeSettings();
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
   document.getElementById("printerContainer").addEventListener("click", async (ev) => {
     const btn = ev.target.closest("button[data-action]");
     if (!btn) return;
     const action = btn.dataset.action;
     const printer = btn.dataset.printer;
+    if (action === "settings") {
+      await openSettingsModal(printer);
+      return;
+    }
     btn.disabled = true;
     try {
       if (action === "test") {
@@ -1455,10 +1863,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload).encode("utf-8")
         self._send_bytes(body, "application/json; charset=utf-8", status)
 
-    def _drain_body(self) -> None:
+    def _read_body(self) -> bytes:
         length = int(self.headers.get("Content-Length", "0") or "0")
         if length > 0:
-            self.rfile.read(min(length, 65536))
+            return self.rfile.read(min(length, 65536))
+        return b""
 
     def _normalized_path(self) -> str:
         path = urlparse(self.path).path or "/"
@@ -1476,11 +1885,37 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if path == "/api/spool":
             self._send_json({"jobs": list_spool_jobs()})
             return
+        m_settings = re.match(r"^/api/printers/([^/]+)/settings$", path)
+        if m_settings:
+            ok, payload, status = get_printer_settings_payload(m_settings.group(1))
+            self._send_json(payload, status)
+            return
+        m_preview = re.match(r"^/api/printers/([^/]+)/preview$", path)
+        if m_preview:
+            png, status = read_printer_preview(m_preview.group(1))
+            if png is None:
+                self._send_json({"error": "No preview available"}, status)
+            else:
+                self._send_bytes(png, "image/png", status)
+            return
         self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
-        self._drain_body()
+        raw_body = self._read_body()
         path = self._normalized_path()
+
+        m_settings = re.match(r"^/api/printers/([^/]+)/settings$", path)
+        if m_settings:
+            try:
+                body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                if not isinstance(body, dict):
+                    raise ValueError("JSON object required")
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                self._send_json({"error": f"Invalid JSON body: {exc}"}, HTTPStatus.BAD_REQUEST)
+                return
+            ok, payload, status = update_printer_settings(m_settings.group(1), body)
+            self._send_json(payload, status)
+            return
 
         if path == "/api/bluetooth/reset":
             ok, msg, status = reset_bluetooth_and_retry()
@@ -1529,7 +1964,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
-    log(f"Serving MT610 Ingress dashboard on http://{LISTEN_HOST}:{LISTEN_PORT}/")
+    log(f"Serving AirPrint Hub Ingress dashboard on http://{LISTEN_HOST}:{LISTEN_PORT}/")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
