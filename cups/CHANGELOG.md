@@ -1,5 +1,41 @@
 # Changelog
 
+## [1.7.6] — 2026-12-29
+
+- Add **Floyd-Steinberg dithering** for photos on **NIIMBOT B1 & D110**
+  (`niimbot_client.py`, `niimbotbt`, `cups-dashboard.py`):
+  - Add per-printer `dither_mode` setting (`"auto"`, `"dither"`, `"threshold"`,
+    default `"auto"`).
+  - `"dither"` applies subtle `ImageOps.autocontrast(gray, cutoff=2)` and
+    converts to 1-bit using Floyd-Steinberg dithering
+    (`Image.Dither.FLOYDSTEINBERG`).
+  - `"threshold"` preserves crisp `L < 180` thresholding for text, barcodes,
+    and QR codes.
+  - `"auto"` detects midtones (more than 5% of fitted grayscale pixels between
+    `30` and `225`) and selects dithering for photos or hard threshold for
+    graphics/text.
+  - Add a **Print Mode** dropdown (`Auto`, `Photo (Dithered)`,
+    `Text / QR (Sharp)`) to the **AirPrint Hub** Settings modal and persist it
+    in `/config/printer_settings.json`.
+- Skip `BleakScanner.discover()` for **NIIMBOT D110** (`niimbot_client.py`):
+  - Attempt a direct `BleakClient(mac, timeout=10.0)` connection immediately
+    over host BlueZ D-Bus instead of burning the worker timeout on doomed scans.
+  - Log `milestone=connected` and list all discovered GATT service and
+    characteristic UUIDs/properties; enable notifications on
+    `bef8d6c9-9c21-4c9e-b632-bd58c1009f9f` (or the first writable/notifiable
+    characteristic under `e7810a71-73ae-499d-8c15-faa9aef0c3f2`) and stream
+    D110 packets.
+  - Only fall back to a single short
+    `BleakScanner.find_device_by_address(mac, timeout=5.0)` when direct connect
+    reports the device was not found, logging the exact exception on failure.
+- Force host BlueZ D-Bus for all `bluetoothctl` calls (`mt610-spooler.py`,
+  `cups-dashboard.py`):
+  - Unconditionally pass
+    `DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket` in
+    `reset_bluetooth_adapter()`, `check_bluez_pairing()`,
+    `reset_bluetooth_and_retry()`, and the BLE worker environment so
+    `bluetoothctl power off/on` never times out on the private container D-Bus.
+
 ## [1.7.5] — 2026-12-29
 
 - Make spooler non-blocking across printers with **round-robin** scheduling

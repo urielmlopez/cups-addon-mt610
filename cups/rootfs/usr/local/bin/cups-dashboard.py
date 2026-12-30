@@ -438,6 +438,10 @@ def get_printer_settings_payload(raw_name: str) -> tuple[bool, dict, int]:
     if rotation not in (0, 90, 180, 270):
         rotation = 0
 
+    dither_mode = str(saved.get("dither_mode") or "auto").strip().lower()
+    if dither_mode not in ("auto", "dither", "threshold"):
+        dither_mode = "auto"
+
     return True, {
         "printer": name,
         "printer_model": info.get("printer_model") or "",
@@ -447,6 +451,7 @@ def get_printer_settings_payload(raw_name: str) -> tuple[bool, dict, int]:
             "paper_size": str(saved.get("paper_size") or info.get("default_media") or ""),
             "darkness": darkness,
             "rotation": rotation,
+            "dither_mode": dither_mode,
         },
         "limits": {
             "min_darkness": min_dark,
@@ -484,11 +489,16 @@ def update_printer_settings(raw_name: str, body: dict) -> tuple[bool, dict, int]
     if rotation not in (0, 90, 180, 270):
         return False, {"error": "Rotation must be 0, 90, 180, or 270"}, HTTPStatus.BAD_REQUEST
 
+    dither_mode = str(body.get("dither_mode") or "auto").strip().lower()
+    if dither_mode not in ("auto", "dither", "threshold"):
+        return False, {"error": "Print mode must be auto, dither, or threshold"}, HTTPStatus.BAD_REQUEST
+
     entry = {
         "display_name": display_name or name,
         "paper_size": paper_size,
         "darkness": darkness,
         "rotation": rotation if is_niimbot else 0,
+        "dither_mode": dither_mode if is_niimbot else "auto",
     }
     ok, err = save_printer_settings(name, entry)
     if not ok:
@@ -653,9 +663,7 @@ def trigger_spooler_retry() -> tuple[bool, str, int]:
 
 def reset_bluetooth_and_retry() -> tuple[bool, str, int]:
     """Power-cycle hci0 via bluetoothctl (fallback: hciconfig) and wake spooler."""
-    env = os.environ.copy()
-    if os.path.exists(HOST_DBUS_SOCKET):
-        env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+    env = {**os.environ, "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={HOST_DBUS_SOCKET}"}
 
     reset_ok = False
     reset_err = ""
@@ -1553,6 +1561,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
           <option value="270">270&deg; Clockwise</option>
         </select>
       </div>
+      <div class="form-group" id="setDitherModeGroup" style="display:none;">
+        <label class="form-label" for="setDitherMode"><span>Print Mode</span></label>
+        <select class="form-select" id="setDitherMode">
+          <option value="auto">Auto</option>
+          <option value="dither">Photo (Dithered)</option>
+          <option value="threshold">Text / QR (Sharp)</option>
+        </select>
+      </div>
       <div class="form-group" id="setPreviewGroup" style="display:none;">
         <div class="form-label"><span>Last Rendered Preview</span></div>
         <div class="preview-box"><img id="setPreviewImg" alt="Last rendered label preview" /></div>
@@ -1909,6 +1925,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
       rotGroup.style.display = data.is_niimbot ? "block" : "none";
       document.getElementById("setRotation").value = String(data.settings.rotation ?? 0);
 
+      const ditherGroup = document.getElementById("setDitherModeGroup");
+      ditherGroup.style.display = data.is_niimbot ? "block" : "none";
+      document.getElementById("setDitherMode").value = data.settings.dither_mode || "auto";
+
       const prevGroup = document.getElementById("setPreviewGroup");
       if (data.has_preview) {
         prevGroup.style.display = "block";
@@ -1937,6 +1957,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
           paper_size: document.getElementById("setPaperSize").value,
           darkness: Number(setDarkness.value),
           rotation: Number(document.getElementById("setRotation").value),
+          dither_mode: document.getElementById("setDitherMode").value,
         }),
       });
       showToast(res.message || "Settings saved");
