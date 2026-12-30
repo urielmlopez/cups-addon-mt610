@@ -31,12 +31,12 @@ except ImportError:
         "label50x80": (384, 640),
         "label40x20": (320, 160),
         "label30x20": (240, 160),
-        "label12x40": (96, 320),
-        "label12x30": (96, 240),
-        "label15x30": (96, 240),
-        "label12x22": (96, 176),
-        "label40x12": (96, 320),
-        "label30x12": (96, 240),
+        "label12x40": (96, 296),
+        "label12x30": (96, 220),
+        "label15x30": (96, 220),
+        "label12x22": (96, 160),
+        "label40x12": (96, 296),
+        "label30x12": (96, 220),
     }
 
     def resolve_canvas_size(model: str, paper_size: str | None = None) -> tuple[int, int]:
@@ -44,7 +44,7 @@ except ImportError:
             hit = _FALLBACK_PAPER_PX.get(str(paper_size).strip().lower())
             if hit:
                 return hit
-        return (96, 320) if str(model).lower() == "d110" else (384, 240)
+        return (96, 296) if str(model).lower() == "d110" else (384, 240)
 
 LISTEN_HOST = "0.0.0.0"
 LISTEN_PORT = 8099
@@ -56,6 +56,8 @@ SPOOLER_PID_PATH = "/run/mt610-spooler.pid"
 HOST_DBUS_SOCKET = "/run/dbus/system_bus_socket"
 AVAHI_SOCKET = "/run/avahi-daemon/socket"
 PPD_DIR = "/config/ppd"
+MODEL_PPD_DIR = "/usr/share/cups/model"
+FILTERED_PPD_DIR = "/tmp"
 PREVIEW_PREFIX = "/run/last_preview_"
 TESTPRINT_CANDIDATES = (
     "/usr/share/cups/data/testprint",
@@ -369,21 +371,100 @@ def save_printer_settings(printer_name: str, entry: dict) -> tuple[bool, str]:
         return False, str(exc)
 
 
-def _ppd_page_size_labels(printer_name: str) -> dict[str, str]:
-    labels: dict[str, str] = {}
-    ppd_path = os.path.join(PPD_DIR, f"{printer_name}.ppd")
+def _safe_queue_filename(printer_name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", printer_name) or "printer"
+
+
+def _find_model_ppd_by_pcfilename(pcfilename: str) -> str | None:
+    target = os.path.basename(pcfilename.strip().strip('"')).lower()
+    if not target or not os.path.isdir(MODEL_PPD_DIR):
+        return None
+    for dirpath, _dirnames, filenames in os.walk(MODEL_PPD_DIR):
+        for fname in filenames:
+            if fname.lower() == target:
+                return os.path.join(dirpath, fname)
+    return None
+
+
+def _resolve_master_ppd(printer_name: str, printer_info: dict | None = None) -> str | None:
+    """Locate the untouched master PPD template for a printer queue."""
+    uri_low = str((printer_info or {}).get("uri") or "").lower()
+    mapped_name = None
+    if uri_low.startswith("niimbotbt://b1/"):
+        mapped_name = "NIIMBOT_B1.ppd"
+    elif uri_low.startswith("niimbotbt://d110/"):
+        mapped_name = "NIIMBOT_D110.ppd"
+    elif uri_low.startswith("mt610bt://"):
+        mapped_name = "iDPRT_MT610.ppd"
+    if mapped_name:
+        candidate = os.path.join(MODEL_PPD_DIR, mapped_name)
+        if os.path.isfile(candidate):
+            return candidate
+
+    active_ppd = os.path.join(PPD_DIR, f"{printer_name}.ppd")
+    backup_ppd = os.path.join(PPD_DIR, f"{_safe_queue_filename(printer_name)}.master.ppd")
+
+    if os.path.isfile(active_ppd):
+        try:
+            with open(active_ppd, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("*PCFileName:"):
+                        pcfile = line.split(":", 1)[1].strip()
+                        hit = _find_model_ppd_by_pcfilename(pcfile)
+                        if hit:
+                            return hit
+                        break
+        except OSError:
+            pass
+
+    if os.path.isfile(backup_ppd):
+        return backup_ppd
+
+    if os.path.isfile(active_ppd):
+        try:
+            with open(active_ppd, "rb") as src, open(backup_ppd, "wb") as dst:
+                dst.write(src.read())
+            return backup_ppd
+        except OSError:
+            return active_ppd
+    return None
+
+
+def _parse_ppd_paper_sizes(ppd_path: str) -> list[dict]:
+    sizes: list[dict] = []
+    seen: set[str] = set()
     try:
         with open(ppd_path, "r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                m = re.match(r"^\*PageSize\s+([^/\s]+)/([^:]+):", line)
-                if m:
-                    labels[m.group(1)] = m.group(2).strip()
+                m = re.match(r"^\*PageSize\s+([^/\s:]+)(?:/([^:]+))?:", line)
+                if not m:
+                    continue
+                key = m.group(1).strip()
+                label = (m.group(2) or key).strip()
+                if key and key not in seen and not key.startswith("Custom."):
+                    seen.add(key)
+                    sizes.append({"value": key, "label": label})
     except OSError:
         pass
+    return sizes
+
+
+def _ppd_page_size_labels(printer_name: str) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    ppd_path = os.path.join(PPD_DIR, f"{printer_name}.ppd")
+    for item in _parse_ppd_paper_sizes(ppd_path):
+        labels[item["value"]] = item["label"]
     return labels
 
 
-def get_available_paper_sizes(printer_name: str) -> list[dict]:
+def get_available_paper_sizes(printer_name: str, printer_info: dict | None = None) -> list[dict]:
+    """Always list all sizes from the untouched master PPD when available."""
+    master_ppd = _resolve_master_ppd(printer_name, printer_info)
+    if master_ppd:
+        master_sizes = _parse_ppd_paper_sizes(master_ppd)
+        if master_sizes:
+            return master_sizes
+
     labels = _ppd_page_size_labels(printer_name)
     sizes: list[dict] = []
     seen: set[str] = set()
@@ -402,6 +483,130 @@ def get_available_paper_sizes(printer_name: str) -> list[dict]:
         for key, lbl in labels.items():
             sizes.append({"value": key, "label": lbl})
     return sizes
+
+
+def build_filtered_ppd(
+    master_ppd_path: str,
+    enabled_sizes: list[str],
+    default_size: str,
+    output_path: str,
+) -> bool:
+    """Write a filtered PPD containing only enabled_sizes with default_size set."""
+    enabled_set = {s for s in enabled_sizes if s}
+    if not enabled_set:
+        return False
+    if default_size not in enabled_set:
+        default_size = enabled_sizes[0]
+
+    default_re = re.compile(r"^\*(DefaultPageSize|DefaultPageRegion|DefaultImageableArea|DefaultPaperDimension):")
+    size_entry_re = re.compile(r"^\*(?:PageSize|PageRegion|ImageableArea|PaperDimension)\s+([^/\s:]+)")
+    localized_size_re = re.compile(r"^\*[A-Za-z0-9_]+\.(?:PageSize|PageRegion)\s+([^/\s:]+)")
+
+    out_lines: list[str] = []
+    try:
+        with open(master_ppd_path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.rstrip("\r\n")
+                m_def = default_re.match(line)
+                if m_def:
+                    out_lines.append(f"*{m_def.group(1)}: {default_size}")
+                    continue
+                m_sz = size_entry_re.match(line)
+                if m_sz:
+                    key = m_sz.group(1).strip()
+                    if key not in enabled_set:
+                        continue
+                    out_lines.append(line)
+                    continue
+                m_loc = localized_size_re.match(line)
+                if m_loc:
+                    key = m_loc.group(1).strip()
+                    if key not in enabled_set:
+                        continue
+                    out_lines.append(line)
+                    continue
+                out_lines.append(line)
+
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        tmp_path = f"{output_path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as out_fh:
+            out_fh.write("\n".join(out_lines) + "\n")
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+        os.replace(tmp_path, output_path)
+        os.chmod(output_path, 0o644)
+        return True
+    except OSError as exc:
+        log(f"Warning: failed to write filtered PPD {output_path}: {exc}")
+        return False
+
+
+def apply_printer_cups_settings(
+    printer_name: str,
+    entry: dict,
+    printer_info: dict | None = None,
+) -> tuple[bool, str]:
+    """Apply display_name, default paper_size, and filtered PPD via lpadmin."""
+    display_name = str(entry.get("display_name") or "").strip()
+    default_size = str(entry.get("paper_size") or "").strip()
+    raw_enabled = entry.get("enabled_paper_sizes")
+
+    master_ppd = _resolve_master_ppd(printer_name, printer_info)
+    filtered_ppd_path = None
+    if master_ppd:
+        master_keys = [item["value"] for item in _parse_ppd_paper_sizes(master_ppd)]
+        if master_keys:
+            if isinstance(raw_enabled, list) and raw_enabled:
+                enabled_set = {str(s).strip() for s in raw_enabled if str(s).strip()}
+                enabled = [k for k in master_keys if k in enabled_set]
+            else:
+                enabled = list(master_keys)
+            if not enabled:
+                enabled = list(master_keys)
+            if not default_size or default_size not in enabled:
+                default_size = enabled[0]
+            candidate_path = os.path.join(
+                FILTERED_PPD_DIR, f"{_safe_queue_filename(printer_name)}_filtered.ppd"
+            )
+            if build_filtered_ppd(master_ppd, enabled, default_size, candidate_path):
+                filtered_ppd_path = candidate_path
+
+    lp_cmd = ["lpadmin", "-p", printer_name]
+    if filtered_ppd_path:
+        lp_cmd.extend(["-P", filtered_ppd_path])
+    if display_name:
+        lp_cmd.extend(["-D", display_name])
+    if default_size:
+        lp_cmd.extend(["-o", f"PageSize={default_size}", "-o", f"media-default={default_size}"])
+
+    rc, _, lp_err = run_cmd(lp_cmd)
+    if rc != 0:
+        return False, (lp_err or "lpadmin failed").strip()
+    return True, ""
+
+
+def apply_all_saved_settings() -> int:
+    """Re-apply persisted display_name, default media, and filtered PPDs on startup."""
+    saved_all = load_all_printer_settings()
+    if not saved_all:
+        return 0
+    printers = {p["name"]: p for p in get_printers()}
+    errors = 0
+    for qname, entry in saved_all.items():
+        if not isinstance(entry, dict) or qname not in printers:
+            continue
+        ok, err = apply_printer_cups_settings(qname, entry, printers[qname])
+        if ok:
+            enabled = entry.get("enabled_paper_sizes")
+            size_info = f"{len(enabled)} enabled" if isinstance(enabled, list) and enabled else "all"
+            log(
+                f"Applied saved settings for '{qname}' "
+                f"(default={entry.get('paper_size') or 'ppd'}, sizes={size_info})."
+            )
+        else:
+            errors += 1
+            log(f"Warning: failed applying saved settings for '{qname}': {err}")
+    return 0 if errors == 0 else 1
 
 
 def _printer_limits(printer_info: dict) -> tuple[bool, int, int, int]:
@@ -423,7 +628,21 @@ def get_printer_settings_payload(raw_name: str) -> tuple[bool, dict, int]:
     info = printers[name]
     saved = load_all_printer_settings().get(name) or {}
     is_niimbot, min_dark, max_dark, def_dark = _printer_limits(info)
-    paper_sizes = get_available_paper_sizes(name)
+    paper_sizes = get_available_paper_sizes(name, info)
+    all_keys = [item["value"] for item in paper_sizes]
+
+    raw_enabled = saved.get("enabled_paper_sizes")
+    if isinstance(raw_enabled, list) and raw_enabled and all_keys:
+        enabled_set = {str(s).strip() for s in raw_enabled if str(s).strip()}
+        enabled_paper_sizes = [k for k in all_keys if k in enabled_set]
+        if not enabled_paper_sizes:
+            enabled_paper_sizes = list(all_keys)
+    else:
+        enabled_paper_sizes = list(all_keys)
+
+    paper_size = str(saved.get("paper_size") or info.get("default_media") or "")
+    if enabled_paper_sizes and paper_size not in enabled_paper_sizes:
+        paper_size = enabled_paper_sizes[0]
 
     try:
         darkness = int(saved.get("darkness") if saved.get("darkness") is not None else def_dark)
@@ -448,7 +667,8 @@ def get_printer_settings_payload(raw_name: str) -> tuple[bool, dict, int]:
         "is_niimbot": is_niimbot,
         "settings": {
             "display_name": str(saved.get("display_name") or info.get("display_name") or name),
-            "paper_size": str(saved.get("paper_size") or info.get("default_media") or ""),
+            "paper_size": paper_size,
+            "enabled_paper_sizes": enabled_paper_sizes,
             "darkness": darkness,
             "rotation": rotation,
             "dither_mode": dither_mode,
@@ -470,11 +690,28 @@ def update_printer_settings(raw_name: str, body: dict) -> tuple[bool, dict, int]
     printers = {p["name"]: p for p in get_printers()}
     info = printers[name]
     is_niimbot, min_dark, max_dark, def_dark = _printer_limits(info)
+    paper_sizes = get_available_paper_sizes(name, info)
+    all_keys = [item["value"] for item in paper_sizes]
 
     display_name = str(body.get("display_name") or "").strip()[:80]
     paper_size = str(body.get("paper_size") or "").strip()
     if paper_size and not re.match(r"^[A-Za-z0-9_.-]+$", paper_size):
         return False, {"error": "Invalid paper size value"}, HTTPStatus.BAD_REQUEST
+
+    raw_enabled = body.get("enabled_paper_sizes")
+    if isinstance(raw_enabled, list):
+        req_set = {str(s).strip() for s in raw_enabled if str(s).strip()}
+        if all_keys:
+            enabled_paper_sizes = [k for k in all_keys if k in req_set]
+        else:
+            enabled_paper_sizes = [s for s in req_set if re.match(r"^[A-Za-z0-9_.-]+$", s)]
+        if not enabled_paper_sizes:
+            return False, {"error": "At least one paper size must remain enabled"}, HTTPStatus.BAD_REQUEST
+    else:
+        enabled_paper_sizes = list(all_keys)
+
+    if enabled_paper_sizes and paper_size not in enabled_paper_sizes:
+        paper_size = enabled_paper_sizes[0]
 
     try:
         darkness = int(body.get("darkness") if body.get("darkness") is not None else def_dark)
@@ -496,6 +733,7 @@ def update_printer_settings(raw_name: str, body: dict) -> tuple[bool, dict, int]
     entry = {
         "display_name": display_name or name,
         "paper_size": paper_size,
+        "enabled_paper_sizes": enabled_paper_sizes,
         "darkness": darkness,
         "rotation": rotation if is_niimbot else 0,
         "dither_mode": dither_mode if is_niimbot else "auto",
@@ -504,16 +742,10 @@ def update_printer_settings(raw_name: str, body: dict) -> tuple[bool, dict, int]
     if not ok:
         return False, {"error": f"Failed to save settings: {err}"}, HTTPStatus.INTERNAL_SERVER_ERROR
 
-    # Apply display_name and paper_size immediately to CUPS via lpadmin
-    lp_cmd = ["lpadmin", "-p", name]
-    if entry["display_name"]:
-        lp_cmd.extend(["-D", entry["display_name"]])
-    if entry["paper_size"]:
-        lp_cmd.extend(["-o", f"PageSize={entry['paper_size']}", "-o", f"media-default={entry['paper_size']}"])
-    rc, _, lp_err = run_cmd(lp_cmd)
-    if rc != 0:
+    applied_ok, lp_err = apply_printer_cups_settings(name, entry, info)
+    if not applied_ok:
         return False, {
-            "error": f"Saved settings, but lpadmin failed: {lp_err.strip()}",
+            "error": f"Saved settings, but lpadmin failed: {lp_err}",
             "settings": entry,
         }, HTTPStatus.INTERNAL_SERVER_ERROR
 
@@ -756,7 +988,7 @@ def _generate_niimbot_test_label(display_name: str, model: str, paper_size: str)
     img = Image.new("L", (draw_w, draw_h), 255)
     draw = ImageDraw.Draw(img)
 
-    inset = 6
+    inset = 4 if str(model).lower() == "d110" else 6
     draw.rectangle(
         [inset, inset, max(inset + 1, draw_w - inset - 1), max(inset + 1, draw_h - inset - 1)],
         outline=0,
@@ -764,26 +996,36 @@ def _generate_niimbot_test_label(display_name: str, model: str, paper_size: str)
     )
 
     lines = [
-        (display_name[:28], max(12, min(28, draw_h // 5))),
+        (display_name[:28], max(11, min(28, draw_h // 5))),
         (f"{paper_size} · {target_w}x{target_h}", max(10, min(20, draw_h // 7))),
-        ("AirPrint Hub Test", max(10, min(18, draw_h // 8))),
+        ("AirPrint Hub Test", max(9, min(18, draw_h // 8))),
     ]
 
+    max_text_w = max(24, draw_w - 2 * (inset + 4))
+    max_text_h = max(20, draw_h - 2 * (inset + 3))
     measured = []
-    gap = max(4, draw_h // 20)
+    gap = max(3, draw_h // 22)
     total_h = 0
     for text, fsize in lines:
-        font = _load_label_font(fsize)
-        bbox = draw.textbbox((0, 0), text, font=font)
-        tw = bbox[2] - bbox[0]
-        th = bbox[3] - bbox[1]
+        use_size = fsize
+        while use_size >= 9:
+            font = _load_label_font(use_size)
+            bbox = draw.textbbox((0, 0), text, font=font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            if tw <= max_text_w:
+                break
+            use_size -= 1
         measured.append((text, font, tw, th, bbox[1]))
         total_h += th
     total_h += gap * (len(measured) - 1)
+    if total_h > max_text_h and gap > 2:
+        gap = max(1, (max_text_h - sum(m[3] for m in measured)) // max(1, len(measured) - 1))
+        total_h = sum(m[3] for m in measured) + gap * (len(measured) - 1)
 
-    y = max(inset + 4, (draw_h - total_h) // 2)
+    y = max(inset + 3, (draw_h - total_h) // 2)
     for text, font, tw, th, top_offset in measured:
-        x = max(inset + 4, (draw_w - tw) // 2)
+        x = max(inset + 3, (draw_w - tw) // 2)
         draw.text((x, y - top_offset), text, fill=0, font=font)
         y += th + gap
 
@@ -1372,6 +1614,33 @@ INDEX_HTML = r"""<!DOCTYPE html>
     font-family: inherit;
   }
   .form-range { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .paper-size-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 170px;
+    overflow-y: auto;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+  }
+  .paper-size-item {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 0.86rem;
+    color: var(--text);
+    cursor: pointer;
+    padding: 3px 2px;
+  }
+  .paper-size-item input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
   .preview-box {
     margin-top: 8px;
     border: 1px dashed var(--border-strong);
@@ -1540,6 +1809,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="form-group">
         <label class="form-label" for="setDisplayName"><span>Display Name</span></label>
         <input class="form-input" id="setDisplayName" type="text" maxlength="80" placeholder="Friendly AirPrint name" />
+      </div>
+      <div class="form-group" id="setEnabledSizesGroup">
+        <div class="form-label">
+          <span>Enabled AirPrint Paper Sizes</span>
+          <span id="setEnabledSizesCount" style="color:var(--text);font-weight:700;"></span>
+        </div>
+        <div class="paper-size-list" id="setEnabledSizesList"></div>
       </div>
       <div class="form-group">
         <label class="form-label" for="setPaperSize"><span>Default Paper / Label Size</span></label>
@@ -1900,6 +2176,41 @@ INDEX_HTML = r"""<!DOCTYPE html>
     if (ev.target === settingsBackdrop) closeSettings();
   });
 
+  let modalAllPaperSizes = [];
+
+  function syncDefaultPaperDropdown(preferredValue = "") {
+    const paperSelect = document.getElementById("setPaperSize");
+    const listEl = document.getElementById("setEnabledSizesList");
+    const countEl = document.getElementById("setEnabledSizesCount");
+    const checkedKeys = Array.from(listEl.querySelectorAll("input[type='checkbox']:checked")).map(cb => cb.value);
+    const activeSizes = modalAllPaperSizes.filter(s => checkedKeys.includes(s.value));
+    if (countEl) {
+      countEl.textContent = modalAllPaperSizes.length ? `${checkedKeys.length}/${modalAllPaperSizes.length}` : "";
+    }
+    const current = preferredValue || paperSelect.value;
+    paperSelect.innerHTML = activeSizes.length
+      ? activeSizes.map(s => `<option value="${esc(s.value)}">${esc(s.label)}</option>`).join("")
+      : `<option value="">No sizes enabled</option>`;
+    if (current && checkedKeys.includes(current)) {
+      paperSelect.value = current;
+    } else if (activeSizes.length) {
+      paperSelect.value = activeSizes[0].value;
+    }
+  }
+
+  document.getElementById("setEnabledSizesList").addEventListener("change", (ev) => {
+    const cb = ev.target;
+    if (!cb || cb.type !== "checkbox") return;
+    const listEl = document.getElementById("setEnabledSizesList");
+    const checked = listEl.querySelectorAll("input[type='checkbox']:checked");
+    if (checked.length === 0) {
+      cb.checked = true;
+      showToast("At least one paper size must remain enabled", true);
+      return;
+    }
+    syncDefaultPaperDropdown();
+  });
+
   async function openSettingsModal(printer) {
     try {
       const data = await apiFetch(`api/printers/${encodeURIComponent(printer)}/settings`);
@@ -1907,14 +2218,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
       document.getElementById("setQueueName").value = printer;
       document.getElementById("setDisplayName").value = data.settings.display_name || printer;
 
-      const paperSelect = document.getElementById("setPaperSize");
       const sizes = data.paper_sizes || [];
-      paperSelect.innerHTML = sizes.length
-        ? sizes.map(s => `<option value="${esc(s.value)}">${esc(s.label)}</option>`).join("")
-        : `<option value="${esc(data.settings.paper_size || "Letter")}">${esc(data.settings.paper_size || "Letter")}</option>`;
-      if (data.settings.paper_size) {
-        paperSelect.value = data.settings.paper_size;
-      }
+      modalAllPaperSizes = sizes.length
+        ? sizes
+        : [{ value: data.settings.paper_size || "Letter", label: data.settings.paper_size || "Letter" }];
+      const enabledSet = new Set(
+        Array.isArray(data.settings.enabled_paper_sizes) && data.settings.enabled_paper_sizes.length
+          ? data.settings.enabled_paper_sizes
+          : modalAllPaperSizes.map(s => s.value)
+      );
+      const listEl = document.getElementById("setEnabledSizesList");
+      listEl.innerHTML = modalAllPaperSizes.map(s => `
+        <label class="paper-size-item">
+          <input type="checkbox" value="${esc(s.value)}" ${enabledSet.has(s.value) ? "checked" : ""} />
+          <span>${esc(s.label)}</span>
+        </label>
+      `).join("");
+      syncDefaultPaperDropdown(data.settings.paper_size || "");
 
       setDarkness.min = String(data.limits?.min_darkness ?? 1);
       setDarkness.max = String(data.limits?.max_darkness ?? 5);
@@ -1948,6 +2268,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
     const printer = document.getElementById("setQueueName").value;
     const saveBtn = document.getElementById("settingsSaveBtn");
     saveBtn.disabled = true;
+    const enabledPaperSizes = Array.from(
+      document.querySelectorAll("#setEnabledSizesList input[type='checkbox']:checked")
+    ).map(cb => cb.value);
+    if (enabledPaperSizes.length === 0) {
+      showToast("At least one paper size must remain enabled", true);
+      return;
+    }
     try {
       const res = await apiFetch(`api/printers/${encodeURIComponent(printer)}/settings`, {
         method: "POST",
@@ -1955,6 +2282,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
         body: JSON.stringify({
           display_name: document.getElementById("setDisplayName").value,
           paper_size: document.getElementById("setPaperSize").value,
+          enabled_paper_sizes: enabledPaperSizes,
           darkness: Number(setDarkness.value),
           rotation: Number(document.getElementById("setRotation").value),
           dither_mode: document.getElementById("setDitherMode").value,
@@ -2152,4 +2480,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if "--apply-settings" in sys.argv[1:]:
+        sys.exit(apply_all_saved_settings())
     sys.exit(main())
