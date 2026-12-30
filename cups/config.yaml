@@ -1,5 +1,5 @@
 ---
-version: 1.7.2
+version: 1.7.3
 slug: cups_mt610
 name: "AirPrint Hub"
 description: "Wireless AirPrint & Bluetooth print server for thermal and label printers (iDPRT MT610, NIIMBOT B1 & D110)"

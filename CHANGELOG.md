@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.7.3] — 2026-12-29
+
+- Fix **NIIMBOT B1** label canvas overflow (`384x401` → exact `384x240` for `Label50x30`):
+  - Add exact 203 dpi label canvas mapping (`PAPER_SIZE_PX`) and `resolve_canvas_size()`
+    in `niimbot_client.py` (`Label50x30` → `384×240`, `Label40x30` → `320×240`,
+    `Label50x50` → `384×400`, `Label50x80` → `384×640`, `Label40x20` → `320×160`,
+    `Label30x20` → `240×160`, `Label12x40` → `96×320`, `Label12x30` → `96×240`).
+  - Scale with `ImageOps.contain()` and center onto a solid white canvas of the
+    exact `(width_px, height_px)` after applying saved rotation; preserve pre-sized
+    1-bit PNGs in `print_image()` without re-padding.
+  - Resolve active paper size in `niimbotbt` from CUPS job options →
+    `/config/printer_settings.json` → PPD `*DefaultPageSize:` → model default,
+    and log `paper_size` alongside rendered dimensions.
+  - Generate a compact single-label PNG test graphic (border, printer name, paper
+    size, `"AirPrint Hub Test"`) for **NIIMBOT B1** and **D110** when clicking
+    **Print Test Page** in **AirPrint Hub**.
+- Faster **NIIMBOT B1** setup & **D110** RFCOMM probe + BLE GATT fallback:
+  - Skip the `3.0s` blocking ACK wait on B1 `set_label_density` (`0x21`) and
+    `set_label_type` (`0x23`) commands to eliminate false timeout warnings.
+  - Probe **NIIMBOT D110** over RFCOMM with heartbeat (`0xDC`) / `get_info` (`0x40`)
+    and log any raw hex bytes received before starting a job.
+  - Install `python3-bleak` in `cups/Dockerfile` and add `NiimbotBLEClient` using
+    host BlueZ D-Bus (`/run/dbus/system_bus_socket`) as an automatic BLE GATT
+    fallback (service `e7810a71-73ae-499d-8c15-faa9aef0c3f2`, characteristic
+    `bef8d6c9-9c21-4c9e-b632-bd58c1009f9f`) whenever D110 RFCOMM fails to connect
+    or returns 0 ACKs.
+  - Log clearly whether each D110 job used `RFCOMM` or `BLE GATT` along with any
+    received response hex bytes.
+
 ## [1.7.2] — 2026-12-29
 
 - Fix blank label prints on **NIIMBOT B1** and **D110**:

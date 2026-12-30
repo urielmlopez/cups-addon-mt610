@@ -11,10 +11,40 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlparse
+
+_NIIMBOT_LIB_DIR = "/usr/local/lib/niimbot"
+if _NIIMBOT_LIB_DIR not in sys.path:
+    sys.path.insert(0, _NIIMBOT_LIB_DIR)
+
+try:
+    from niimbot_client import resolve_canvas_size
+except ImportError:
+    _FALLBACK_PAPER_PX = {
+        "label50x30": (384, 240),
+        "label40x30": (320, 240),
+        "label50x50": (384, 400),
+        "label50x80": (384, 640),
+        "label40x20": (320, 160),
+        "label30x20": (240, 160),
+        "label12x40": (96, 320),
+        "label12x30": (96, 240),
+        "label15x30": (96, 240),
+        "label12x22": (96, 176),
+        "label40x12": (96, 320),
+        "label30x12": (96, 240),
+    }
+
+    def resolve_canvas_size(model: str, paper_size: str | None = None) -> tuple[int, int]:
+        if paper_size:
+            hit = _FALLBACK_PAPER_PX.get(str(paper_size).strip().lower())
+            if hit:
+                return hit
+        return (96, 320) if str(model).lower() == "d110" else (384, 240)
 
 LISTEN_HOST = "0.0.0.0"
 LISTEN_PORT = 8099
@@ -688,16 +718,125 @@ def validate_printer_name(raw_name: str) -> str | None:
     return name
 
 
+def _load_label_font(size: int):
+    from PIL import ImageFont
+
+    for path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/opentype/urw-base35/NimbusSans-Bold.otf",
+    ):
+        if os.path.isfile(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    # Pillow 9.4 (Debian Bookworm) load_default() does not accept a size argument.
+    return ImageFont.load_default()
+
+
+def _generate_niimbot_test_label(display_name: str, model: str, paper_size: str) -> str:
+    """Create a compact single-label PNG test graphic sized to the active label."""
+    from PIL import Image, ImageDraw
+
+    target_w, target_h = resolve_canvas_size(model, paper_size)
+    rotate_for_tape = target_w < target_h
+    draw_w, draw_h = (target_h, target_w) if rotate_for_tape else (target_w, target_h)
+
+    img = Image.new("L", (draw_w, draw_h), 255)
+    draw = ImageDraw.Draw(img)
+
+    inset = 6
+    draw.rectangle(
+        [inset, inset, max(inset + 1, draw_w - inset - 1), max(inset + 1, draw_h - inset - 1)],
+        outline=0,
+        width=2,
+    )
+
+    lines = [
+        (display_name[:28], max(12, min(28, draw_h // 5))),
+        (f"{paper_size} · {target_w}x{target_h}", max(10, min(20, draw_h // 7))),
+        ("AirPrint Hub Test", max(10, min(18, draw_h // 8))),
+    ]
+
+    measured = []
+    gap = max(4, draw_h // 20)
+    total_h = 0
+    for text, fsize in lines:
+        font = _load_label_font(fsize)
+        bbox = draw.textbbox((0, 0), text, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        measured.append((text, font, tw, th, bbox[1]))
+        total_h += th
+    total_h += gap * (len(measured) - 1)
+
+    y = max(inset + 4, (draw_h - total_h) // 2)
+    for text, font, tw, th, top_offset in measured:
+        x = max(inset + 4, (draw_w - tw) // 2)
+        draw.text((x, y - top_offset), text, fill=0, font=font)
+        y += th + gap
+
+    if rotate_for_tape:
+        img = img.rotate(90, expand=True, fillcolor=255)
+
+    fd, tmp_path = tempfile.mkstemp(prefix="niimbot_test_", suffix=".png")
+    os.close(fd)
+    img.save(tmp_path, format="PNG")
+    return tmp_path
+
+
 def print_test_page(raw_name: str) -> tuple[bool, str, int]:
     name = validate_printer_name(raw_name)
     if not name:
         return False, "Unknown printer queue", HTTPStatus.NOT_FOUND
 
+    info = {p["name"]: p for p in get_printers()}.get(name, {})
+    uri_low = str(info.get("uri") or "").lower()
+    if uri_low.startswith("niimbotbt://"):
+        parsed_uri = urlparse(str(info.get("uri") or ""))
+        model = (parsed_uri.netloc or "").strip().lower()
+        if model not in ("b1", "d110"):
+            model = "d110" if "d110" in name.lower() else "b1"
+        paper_size = str(
+            info.get("default_media") or ("Label12x40" if model == "d110" else "Label50x30")
+        )
+        display_name = str(info.get("display_name") or name)
+        tmp_png = None
+        try:
+            tmp_png = _generate_niimbot_test_label(display_name, model, paper_size)
+            rc, out, err = run_cmd(
+                [
+                    "lp",
+                    "-d",
+                    name,
+                    "-o",
+                    f"PageSize={paper_size}",
+                    "-o",
+                    f"media={paper_size}",
+                    "-t",
+                    "AirPrint Hub Test Label",
+                    tmp_png,
+                ],
+                timeout=15,
+            )
+            if rc != 0:
+                return False, (err or out or "lp command failed").strip(), HTTPStatus.INTERNAL_SERVER_ERROR
+            return True, (out.strip() or f"Submitted test label ({paper_size}) to {name}"), HTTPStatus.OK
+        except Exception as exc:
+            return False, f"Failed to generate test label: {exc}", HTTPStatus.INTERNAL_SERVER_ERROR
+        finally:
+            if tmp_png:
+                try:
+                    os.unlink(tmp_png)
+                except OSError:
+                    pass
+
     test_file = next((p for p in TESTPRINT_CANDIDATES if os.path.isfile(p)), None)
     if not test_file:
         return False, "CUPS test page file not found", HTTPStatus.INTERNAL_SERVER_ERROR
 
-    rc, out, err = run_cmd(["lp", "-d", name, "-t", "MT610 Test Page", test_file], timeout=15)
+    rc, out, err = run_cmd(["lp", "-d", name, "-t", "AirPrint Hub Test Page", test_file], timeout=15)
     if rc != 0:
         return False, (err or out or "lp command failed").strip(), HTTPStatus.INTERNAL_SERVER_ERROR
     return True, (out.strip() or f"Submitted test page to {name}"), HTTPStatus.OK
