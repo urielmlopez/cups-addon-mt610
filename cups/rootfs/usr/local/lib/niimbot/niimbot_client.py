@@ -85,7 +85,9 @@ CMD_END_PRINT = 0xF3
 NIIMBOT_BLE_SERVICE_UUID = "e7810a71-73ae-499d-8c15-faa9aef0c3f2"
 NIIMBOT_BLE_CHAR_UUID = "bef8d6c9-9c21-4c9e-b632-bd58c1009f9f"
 HOST_DBUS_SOCKET = "/run/dbus/system_bus_socket"
+HOST_DBUS_ADDRESS = f"unix:path={HOST_DBUS_SOCKET}"
 
+VALID_DITHER_MODES = ("auto", "dither", "threshold")
 IO_TIMEOUT_S = 5.0
 
 
@@ -160,7 +162,34 @@ class NiimbotPacket:
         return f"NiimbotPacket(type=0x{self.pkt_type:02X}, data={self.data.hex()})"
 
 
-def prepare_monochrome_image(img, model: str, rotation: int = 0, paper_size: str | None = None):
+def resolve_dither_mode(gray_img, dither_mode: str = "auto") -> str:
+    """Resolve effective 1-bit conversion mode ('dither' or 'threshold').
+
+    In 'auto' mode, detects photos/continuous-tone images when more than 5% of
+    grayscale pixels fall in midtones (30 < L < 225).
+    """
+    mode = str(dither_mode or "auto").strip().lower()
+    if mode not in VALID_DITHER_MODES:
+        mode = "auto"
+    if mode != "auto":
+        return mode
+
+    gray = gray_img if gray_img.mode == "L" else gray_img.convert("L")
+    total_px = gray.width * gray.height
+    if total_px <= 0:
+        return "threshold"
+    hist = gray.histogram()
+    midtone_px = sum(hist[31:225])
+    return "dither" if (midtone_px / float(total_px)) > 0.05 else "threshold"
+
+
+def prepare_monochrome_image(
+    img,
+    model: str,
+    rotation: int = 0,
+    paper_size: str | None = None,
+    dither_mode: str = "auto",
+):
     """Convert any PIL Image to a 1-bit monochrome bitmap at exact label canvas size.
 
     - Composites RGBA/LA/palette-with-transparency onto solid white (#FFFFFF).
@@ -168,7 +197,8 @@ def prepare_monochrome_image(img, model: str, rotation: int = 0, paper_size: str
       content 90° for narrow vertical tape (e.g. D110 96x320) when rotation == 0.
     - Scales with ImageOps.contain() and centers on a solid white (width_px, height_px)
       canvas matching the selected paper size at 203 dpi (e.g. 384x240 for Label50x30).
-    - Thresholds cleanly at L < 180 = black (0 in PIL '1' mode), else white (255).
+    - Converts using Floyd-Steinberg dithering (with subtle autocontrast) for photos
+      or crisp hard threshold (L < 180) for text/barcodes/QR codes.
     """
     from PIL import Image, ImageOps
 
@@ -193,12 +223,21 @@ def prepare_monochrome_image(img, model: str, rotation: int = 0, paper_size: str
     resampling = getattr(Image, "Resampling", Image).LANCZOS
     fitted = ImageOps.contain(gray, (target_w, target_h), method=resampling)
 
+    # Decide dither mode on fitted content before adding white canvas margins.
+    effective_mode = resolve_dither_mode(fitted, dither_mode)
+    if effective_mode == "dither":
+        fitted = ImageOps.autocontrast(fitted, cutoff=2)
+
     canvas = Image.new("L", (target_w, target_h), 255)
     offset_x = (target_w - fitted.width) // 2
     offset_y = (target_h - fitted.height) // 2
     canvas.paste(fitted, (offset_x, offset_y))
 
-    mono = canvas.point(lambda p: 0 if p < 180 else 255, mode="1")
+    if effective_mode == "dither":
+        floyd = getattr(getattr(Image, "Dither", Image), "FLOYDSTEINBERG", Image.FLOYDSTEINBERG)
+        mono = canvas.convert("1", dither=floyd)
+    else:
+        mono = canvas.point(lambda p: 0 if p < 180 else 255, mode="1")
     return mono
 
 
@@ -604,11 +643,94 @@ class NiimbotBLEClient:
     @staticmethod
     def _ensure_host_dbus() -> str:
         # bleak (dbus-fast) must talk to host BlueZ, NOT the private Avahi/CUPS D-Bus.
-        if os.path.exists(HOST_DBUS_SOCKET):
-            addr = f"unix:path={HOST_DBUS_SOCKET}"
-            os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = addr
-            return addr
-        return os.environ.get("DBUS_SYSTEM_BUS_ADDRESS", "<default>")
+        os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = HOST_DBUS_ADDRESS
+        return HOST_DBUS_ADDRESS
+
+    @staticmethod
+    def _is_device_not_found_error(exc: Exception) -> bool:
+        cls_name = exc.__class__.__name__.lower()
+        msg = str(exc).lower()
+        return (
+            "devicenotfound" in cls_name
+            or "was not found" in msg
+            or "not found" in msg
+        )
+
+    async def _connect_ble_client(self):
+        """Connect directly to self.mac first without running BleakScanner.discover().
+
+        Only falls back to a single short BleakScanner.find_device_by_address(timeout=5.0)
+        if direct BleakClient(mac, timeout=10.0) fails with 'device not found'.
+        """
+        from bleak import BleakClient, BleakScanner
+
+        dbus_addr = self._ensure_host_dbus()
+        self._log(
+            f"NIIMBOT [{self.model}] BLE milestone=connect_direct "
+            f"mac={self.mac} dbus={dbus_addr}"
+        )
+
+        client = BleakClient(self.mac, timeout=10.0)
+        try:
+            await client.connect()
+            self.connected_address = self.mac
+            return client
+        except Exception as exc:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            if not self._is_device_not_found_error(exc):
+                self._log(
+                    f"NIIMBOT [{self.model}] BLE direct connect failed "
+                    f"({type(exc).__name__}: {exc})"
+                )
+                raise
+            self._log(
+                f"NIIMBOT [{self.model}] BLE direct connect did not find device "
+                f"({type(exc).__name__}: {exc}); trying single "
+                f"find_device_by_address({self.mac}, timeout=5.0)..."
+            )
+
+        try:
+            device = await asyncio.wait_for(
+                BleakScanner.find_device_by_address(self.mac, timeout=5.0),
+                timeout=7.0,
+            )
+        except Exception as scan_exc:
+            self._log(
+                f"NIIMBOT [{self.model}] BLE find_device_by_address({self.mac}, timeout=5.0) "
+                f"failed ({type(scan_exc).__name__}: {scan_exc})"
+            )
+            raise
+
+        if device is None:
+            raise ConnectionError(
+                f"BLE device {self.mac} not found via direct connect or "
+                "find_device_by_address(timeout=5.0)"
+            )
+
+        found_addr = str(getattr(device, "address", self.mac))
+        self._log(
+            f"NIIMBOT [{self.model}] BLE milestone=device_found "
+            f"name={getattr(device, 'name', None)!r} addr={found_addr} via=find_by_address"
+        )
+
+        client = BleakClient(device, timeout=10.0)
+        try:
+            await client.connect()
+            self.connected_address = found_addr
+            return client
+        except Exception as conn_exc:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            self._log(
+                f"NIIMBOT [{self.model}] BLE connect after find_device_by_address failed "
+                f"({type(conn_exc).__name__}: {conn_exc})"
+            )
+            raise
 
     def _clear_bluez_cache(self) -> bool:
         """Clear any stale BR/EDR BlueZ cache entry before LE-only scanning."""
@@ -876,35 +998,57 @@ class NiimbotBLEClient:
 
         target_svc = NIIMBOT_BLE_SERVICE_UUID.lower()
         target_char = NIIMBOT_BLE_CHAR_UUID.lower()
-        found_elsewhere: tuple[str, list[str]] | None = None
         all_services = list(services) if services is not None else []
 
-        for svc in all_services:
-            svc_uuid = str(getattr(svc, "uuid", "")).lower()
-            for ch in getattr(svc, "characteristics", None) or []:
-                ch_uuid = str(getattr(ch, "uuid", "")).lower()
-                props = [str(p).lower() for p in (getattr(ch, "properties", None) or [])]
-                if ch_uuid == target_char:
-                    if svc_uuid == target_svc:
-                        return str(getattr(ch, "uuid", NIIMBOT_BLE_CHAR_UUID)), props
-                    found_elsewhere = (str(getattr(ch, "uuid", NIIMBOT_BLE_CHAR_UUID)), props)
-
-        # Log all discovered GATT services/characteristics when expected pair is missing.
+        # Always log discovered GATT service and characteristic UUIDs.
         self._log(
-            f"NIIMBOT [{self.model}] Expected BLE char {NIIMBOT_BLE_CHAR_UUID} under service "
-            f"{NIIMBOT_BLE_SERVICE_UUID} not found; discovered {len(all_services)} service(s):"
+            f"NIIMBOT [{self.model}] BLE discovered {len(all_services)} GATT service(s):"
         )
+        exact_match: tuple[str, list[str]] | None = None
+        svc_write_notify: tuple[str, list[str]] | None = None
+        svc_write_only: tuple[str, list[str]] | None = None
+        found_elsewhere: tuple[str, list[str]] | None = None
+
         for svc in all_services:
             svc_uuid = str(getattr(svc, "uuid", ""))
+            svc_uuid_l = svc_uuid.lower()
             chars = list(getattr(svc, "characteristics", None) or [])
             if not chars:
                 self._log(f"  GATT service {svc_uuid} (no characteristics)")
                 continue
             for ch in chars:
                 ch_uuid = str(getattr(ch, "uuid", ""))
-                props = list(getattr(ch, "properties", None) or [])
+                ch_uuid_l = ch_uuid.lower()
+                props = [str(p).lower() for p in (getattr(ch, "properties", None) or [])]
                 self._log(f"  GATT service {svc_uuid} char {ch_uuid} props={props}")
 
+                is_writable = ("write" in props) or ("write-without-response" in props)
+                is_notifiable = ("notify" in props) or ("indicate" in props)
+                if ch_uuid_l == target_char:
+                    if svc_uuid_l == target_svc:
+                        exact_match = (ch_uuid, props)
+                    elif found_elsewhere is None:
+                        found_elsewhere = (ch_uuid, props)
+                elif svc_uuid_l == target_svc and is_writable:
+                    if is_notifiable and svc_write_notify is None:
+                        svc_write_notify = (ch_uuid, props)
+                    elif svc_write_only is None:
+                        svc_write_only = (ch_uuid, props)
+
+        if exact_match is not None:
+            return exact_match
+        if svc_write_notify is not None:
+            self._log(
+                f"NIIMBOT [{self.model}] Using first writable+notifiable characteristic "
+                f"{svc_write_notify[0]} under service {NIIMBOT_BLE_SERVICE_UUID}."
+            )
+            return svc_write_notify
+        if svc_write_only is not None:
+            self._log(
+                f"NIIMBOT [{self.model}] Using first writable characteristic "
+                f"{svc_write_only[0]} under service {NIIMBOT_BLE_SERVICE_UUID}."
+            )
+            return svc_write_only
         if found_elsewhere is not None:
             self._log(
                 f"NIIMBOT [{self.model}] Using characteristic {found_elsewhere[0]} "
@@ -913,8 +1057,7 @@ class NiimbotBLEClient:
             return found_elsewhere
 
         raise RuntimeError(
-            f"Expected NIIMBOT BLE characteristic {NIIMBOT_BLE_CHAR_UUID} "
-            f"under service {NIIMBOT_BLE_SERVICE_UUID} not found"
+            f"No writable NIIMBOT BLE characteristic found under service {NIIMBOT_BLE_SERVICE_UUID}"
         )
 
     async def _write_bytes(
@@ -991,8 +1134,6 @@ class NiimbotBLEClient:
     async def _print_image_async(
         self, img, density: int | None = None, quantity: int = 1, on_connected=None
     ) -> int:
-        from bleak import BleakClient
-
         max_width = int(self.spec["max_width"])
         if img.mode == "1" and 0 < img.width <= max_width and img.width % 8 == 0 and img.height > 0:
             mono = img
@@ -1013,10 +1154,8 @@ class NiimbotBLEClient:
         self.acks_received = 0
         self._rx_event = asyncio.Event()
 
-        device = await self._find_device()
-        self.connected_address = str(device if isinstance(device, str) else getattr(device, "address", self.mac))
-
-        async with BleakClient(device, timeout=12.0) as client:
+        client = await self._connect_ble_client()
+        try:
             if on_connected is not None:
                 on_connected()
             mtu = getattr(client, "mtu_size", None)
@@ -1186,6 +1325,11 @@ class NiimbotBLEClient:
                         await client.stop_notify(target_char)
                     except Exception:
                         pass
+        finally:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
 
     def print_image(self, img, density: int | None = None, quantity: int = 1, on_connected=None) -> int:
         self._ensure_host_dbus()

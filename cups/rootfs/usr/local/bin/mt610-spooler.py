@@ -52,7 +52,13 @@ STATUS_PATH = "/run/mt610-spooler-status.json"
 PID_PATH = "/run/mt610-spooler.pid"
 RECENT_JOBS_PATH = "/run/mt610-recent-jobs.json"
 HOST_DBUS_SOCKET = "/run/dbus/system_bus_socket"
+HOST_DBUS_ADDRESS = f"unix:path={HOST_DBUS_SOCKET}"
 RECENT_WINDOW_S = 120
+
+
+def _host_dbus_env(**extra: str) -> dict[str, str]:
+    """Return environment forcing BlueZ/bluetoothctl onto the host system D-Bus."""
+    return {**os.environ, "DBUS_SYSTEM_BUS_ADDRESS": HOST_DBUS_ADDRESS, **extra}
 
 DEFAULT_CHANNEL = 1
 CONNECT_TIMEOUT_S = 12
@@ -460,9 +466,7 @@ def remove_spool_file(path: str) -> None:
 def reset_bluetooth_adapter(reason: str) -> bool:
     """Power-cycle hci0 via bluetoothctl (fallback: hciconfig hci0 reset)."""
     log(f"Resetting Bluetooth adapter to clear wedged state (reason: {reason})")
-    env = os.environ.copy()
-    if os.path.exists(HOST_DBUS_SOCKET):
-        env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+    env = _host_dbus_env()
 
     rc_off, out_off, err_off, to_off, stopped = _run_interruptible_subprocess(
         ["bluetoothctl", "power", "off"], timeout=8, env=env, capture_output=True
@@ -529,10 +533,7 @@ def lookup_rfcomm_channel(mac: str) -> tuple[int, bool, bool]:
 
 def check_bluez_pairing(mac: str) -> str | None:
     """Check host BlueZ pairing/trust state on ECONNRESET and auto-trust if known."""
-    if not os.path.exists(HOST_DBUS_SOCKET):
-        return None
-    env = os.environ.copy()
-    env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+    env = _host_dbus_env()
     rc, out, _err, timed_out, stopped = _run_interruptible_subprocess(
         ["bluetoothctl", "info", mac], timeout=5, env=env, capture_output=True
     )
@@ -695,8 +696,7 @@ def run_ble_worker(job_json_path: str) -> int:
     signal.signal(signal.SIGTERM, _worker_exit)
     signal.signal(signal.SIGINT, _worker_exit)
 
-    if os.path.exists(HOST_DBUS_SOCKET):
-        os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+    os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = HOST_DBUS_ADDRESS
 
     try:
         with open(job_json_path, "r", encoding="utf-8") as fh:
@@ -784,10 +784,7 @@ def stream_niimbot_ble(
     except (TypeError, ValueError):
         density = int(spec.get("density", 2))
 
-    env = os.environ.copy()
-    env["PYTHONUNBUFFERED"] = "1"
-    if os.path.exists(HOST_DBUS_SOCKET):
-        env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+    env = _host_dbus_env(PYTHONUNBUFFERED="1")
 
     with tempfile.TemporaryDirectory(prefix="niimbot_ble_") as tmpdir:
         job_json_path = os.path.join(tmpdir, "job.json")
@@ -1323,8 +1320,7 @@ def main() -> int:
         signal.signal(signal.SIGUSR1, _handle_retry)
 
     # Ensure bleak and bluetoothctl always talk to host BlueZ, not private Avahi/CUPS D-Bus.
-    if os.path.exists(HOST_DBUS_SOCKET):
-        os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+    os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = HOST_DBUS_ADDRESS
 
     configured = load_configured_printers()
     if not configured:
