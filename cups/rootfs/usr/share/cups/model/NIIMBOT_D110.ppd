@@ -1,0 +1,83 @@
+*PPD-Adobe: "4.3"
+*FormatVersion: "4.3"
+*FileVersion: "1.0.0"
+*LanguageVersion: English
+*LanguageEncoding: ISOLatin1
+*PCFileName: "NIIMBOT_D110.ppd"
+*Product: "(NIIMBOT D110)"
+*Manufacturer: "NIIMBOT"
+*ModelName: "D110"
+*ShortNickName: "NIIMBOT D110"
+*NickName: "NIIMBOT D110 Thermal Label Printer (203 dpi)"
+*PSVersion: "(3010.000) 0"
+*LanguageLevel: "3"
+*ColorDevice: False
+*DefaultColorSpace: Gray
+*FileSystem: False
+*Throughput: "1"
+*LandscapeOrientation: Plus90
+*TTRasterizer: Type42
+*cupsVersion: 1.5
+*cupsModelNumber: 2
+*cupsManualCopies: False
+*cupsFilter: "application/vnd.cups-pdf 0 -"
+
+*MaxMediaWidth: "113"
+*MaxMediaHeight: "500"
+*HWMargins: 0 0 0 0
+*CustomPageSize True: "pop pop pop <</PageSize[5 -2 roll]/ImagingBBox null>>setpagedevice"
+*ParamCustomPageSize Width: 1 points 24 113
+*ParamCustomPageSize Height: 2 points 24 500
+*ParamCustomPageSize WidthOffset: 3 points 0 0
+*ParamCustomPageSize HeightOffset: 4 points 0 0
+*ParamCustomPageSize Orientation: 5 int 0 0
+*RequiresPageRegion All: True
+
+*OpenGroup: General/General
+
+*OpenUI *PageSize/Media Size: PickOne
+*OrderDependency: 10 AnySetup *PageSize
+*DefaultPageSize: Label12x40
+*PageSize Label12x40/12 x 40 mm (0.5 x 1.6 in): "<</PageSize[34 113]/ImagingBBox null>>setpagedevice"
+*PageSize Label12x30/12 x 30 mm (0.5 x 1.2 in): "<</PageSize[34 85]/ImagingBBox null>>setpagedevice"
+*PageSize Label15x30/15 x 30 mm (0.6 x 1.2 in): "<</PageSize[43 85]/ImagingBBox null>>setpagedevice"
+*PageSize Label12x22/12 x 22 mm (0.5 x 0.9 in): "<</PageSize[34 62]/ImagingBBox null>>setpagedevice"
+*PageSize Label40x12/40 x 12 mm (1.6 x 0.5 in): "<</PageSize[113 34]/ImagingBBox null>>setpagedevice"
+*PageSize Label30x12/30 x 12 mm (1.2 x 0.5 in): "<</PageSize[85 34]/ImagingBBox null>>setpagedevice"
+*CloseUI: *PageSize
+
+*OpenUI *PageRegion/Media Size: PickOne
+*OrderDependency: 10 AnySetup *PageRegion
+*DefaultPageRegion: Label12x40
+*PageRegion Label12x40/12 x 40 mm (0.5 x 1.6 in): "<</PageSize[34 113]/ImagingBBox null>>setpagedevice"
+*PageRegion Label12x30/12 x 30 mm (0.5 x 1.2 in): "<</PageSize[34 85]/ImagingBBox null>>setpagedevice"
+*PageRegion Label15x30/15 x 30 mm (0.6 x 1.2 in): "<</PageSize[43 85]/ImagingBBox null>>setpagedevice"
+*PageRegion Label12x22/12 x 22 mm (0.5 x 0.9 in): "<</PageSize[34 62]/ImagingBBox null>>setpagedevice"
+*PageRegion Label40x12/40 x 12 mm (1.6 x 0.5 in): "<</PageSize[113 34]/ImagingBBox null>>setpagedevice"
+*PageRegion Label30x12/30 x 12 mm (1.2 x 0.5 in): "<</PageSize[85 34]/ImagingBBox null>>setpagedevice"
+*CloseUI: *PageRegion
+
+*DefaultImageableArea: Label12x40
+*ImageableArea Label12x40/12 x 40 mm (0.5 x 1.6 in): "0 0 34 113"
+*ImageableArea Label12x30/12 x 30 mm (0.5 x 1.2 in): "0 0 34 85"
+*ImageableArea Label15x30/15 x 30 mm (0.6 x 1.2 in): "0 0 43 85"
+*ImageableArea Label12x22/12 x 22 mm (0.5 x 0.9 in): "0 0 34 62"
+*ImageableArea Label40x12/40 x 12 mm (1.6 x 0.5 in): "0 0 113 34"
+*ImageableArea Label30x12/30 x 12 mm (1.2 x 0.5 in): "0 0 85 34"
+
+*DefaultPaperDimension: Label12x40
+*PaperDimension Label12x40/12 x 40 mm (0.5 x 1.6 in): "34 113"
+*PaperDimension Label12x30/12 x 30 mm (0.5 x 1.2 in): "34 85"
+*PaperDimension Label15x30/15 x 30 mm (0.6 x 1.2 in): "43 85"
+*PaperDimension Label12x22/12 x 22 mm (0.5 x 0.9 in): "34 62"
+*PaperDimension Label40x12/40 x 12 mm (1.6 x 0.5 in): "113 34"
+*PaperDimension Label30x12/30 x 12 mm (1.2 x 0.5 in): "85 34"
+
+*OpenUI *Resolution/Resolution: PickOne
+*OrderDependency: 10 AnySetup *Resolution
+*DefaultResolution: 203x203dpi
+*Resolution 203x203dpi/203 x 203 dpi: "<</HWResolution[203 203]>>setpagedevice"
+*CloseUI: *Resolution
+
+*CloseGroup: General
+*DefaultFont: Courier

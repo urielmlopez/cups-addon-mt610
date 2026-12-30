@@ -1,5 +1,50 @@
 # Changelog
 
+## [1.7.1] — 2026-12-29
+
+- Rebrand add-on to **AirPrint Hub** (keeping `slug: cups_mt610` intact for
+  seamless in-place upgrades preserving `/config` and `/data/spool`):
+  - Update `name`, `panel_title`, and `description` in `cups/config.yaml` and
+    remove `webui` so **Open Web UI** opens the Ingress dashboard directly.
+  - Disable the legacy raw CUPS HTML admin UI (`WebInterface No` in `cups.sh`)
+    while keeping IPP/AirPrint running on port `631`.
+  - Clean up `cups-dashboard.py`: update `<title>`/`<h1>` to **AirPrint Hub**,
+    remove the **Open Raw CUPS :631** button and **Raw CUPS Admin** quick
+    navigation tile (4-column grid), and rename **CUPS Server** to
+    **Print Engine**.
+  - Rewrite `cups/DOCS.md` and `cups/README.md` for **AirPrint Hub**'s
+    zero-touch multi-printer workflow (`iDPRT MT610`, `NIIMBOT B1`,
+    `NIIMBOT D110`) with no manual `:631` setup references.
+
+## [1.7.0] — 2026-12-29
+
+- Add wireless Bluetooth label printing support for **NIIMBOT B1** (20–50 mm /
+  384 px) and **NIIMBOT D110** (12 mm / 96 px) alongside the **iDPRT MT610**:
+  - Add optional `niimbot_b1_mac` and `niimbot_d110_mac` config options in
+    `cups/config.yaml`.
+  - Install `python3-pil` (Pillow) and `poppler-utils` (`pdftoppm`) in
+    `cups/Dockerfile`.
+  - Vendor lightweight RFCOMM protocol client
+    `/usr/local/lib/niimbot/niimbot_client.py` supporting B1 and D110 framing,
+    XOR checksums, monochrome bitmap conversion, and `0x85` row encoding.
+  - Add decoupled CUPS backend `/usr/lib/cups/backend/niimbotbt` supporting
+    `niimbotbt://b1/<MAC>` and `niimbotbt://d110/<MAC>`, rendering jobs to
+    203 dpi 1-bit PNG + `.json` sidecar in `/data/spool/<queue_name>/` with
+    60-second SHA-256 deduplication and immediate `exit 0`.
+  - Add 203 dpi label PPDs (`NIIMBOT_B1.ppd`, `NIIMBOT_D110.ppd`) and
+    auto-provision/enable shared AirPrint queues in `cups.sh` when configured.
+  - Extend `01-bluetooth.sh` to trust all configured Bluetooth MACs without
+    scanning.
+- Upgrade `mt610-spooler.py` into a multi-printer spooler watching both
+  `/data/spool/*.bin` (MT610) and `/data/spool/<queue>/*.png` (NIIMBOT B1/D110),
+  preserving all `1.6.4` reliability rules (4096-byte unthrottled MT610 writes,
+  per-MAC retry backoff, shared `hci0` auto-heal with 120s cooldown, zero idle
+  traffic, and immediate payload + sidecar deletion after `bytes_sent > 0`).
+- Update the Ingress dashboard (`cups-dashboard.py`) to show model badges on
+  all configured printer cards (`iDPRT MT610`, `NIIMBOT B1`, `NIIMBOT D110`),
+  show the target printer on every waiting spool job, and support cancelling
+  queued jobs across both MT610 and NIIMBOT spool folders.
+
 ## [1.6.4] — 2026-12-29
 
 - Revert RFCOMM send throttling in `mt610-spooler.py` back to `4096`-byte

@@ -20,7 +20,9 @@ RUN \
         bluez \
         dbus \
         libnss-mdns \
+        poppler-utils \
         python3 \
+        python3-pil \
         usbutils \
         libcups2 \
         libcupsimage2 \
@@ -94,11 +96,27 @@ RUN \
         /etc/cont-init.d/cups.sh \
         /etc/avahi/avahi-daemon.conf \
         /usr/lib/cups/backend/mt610bt \
+        /usr/lib/cups/backend/niimbotbt \
+        /usr/local/bin/mt610-spooler.py \
+        /usr/local/bin/cups-dashboard.py \
+        /usr/local/lib/niimbot/niimbot_client.py \
+        /usr/share/cups/model/NIIMBOT_B1.ppd \
+        /usr/share/cups/model/NIIMBOT_D110.ppd && \
+    chmod 755 \
+        /etc/cont-init.d/01-bluetooth.sh \
+        /etc/cont-init.d/cups.sh \
         /usr/local/bin/mt610-spooler.py \
         /usr/local/bin/cups-dashboard.py && \
-    chmod 755 /etc/cont-init.d/01-bluetooth.sh /etc/cont-init.d/cups.sh /usr/local/bin/mt610-spooler.py /usr/local/bin/cups-dashboard.py && \
-    chown root:root /usr/lib/cups/backend/mt610bt && \
-    chmod 700 /usr/lib/cups/backend/mt610bt
+    chown root:root /usr/lib/cups/backend/mt610bt /usr/lib/cups/backend/niimbotbt && \
+    chmod 700 /usr/lib/cups/backend/mt610bt /usr/lib/cups/backend/niimbotbt && \
+    chown root:root \
+        /usr/share/cups/model/NIIMBOT_B1.ppd \
+        /usr/share/cups/model/NIIMBOT_D110.ppd \
+        /usr/local/lib/niimbot/niimbot_client.py && \
+    chmod 644 \
+        /usr/share/cups/model/NIIMBOT_B1.ppd \
+        /usr/share/cups/model/NIIMBOT_D110.ppd \
+        /usr/local/lib/niimbot/niimbot_client.py
 
 # Expose CUPS web interface and Ingress dashboard ports
 EXPOSE 631 8099

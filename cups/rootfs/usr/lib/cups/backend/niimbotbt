@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""CUPS decoupled spool-writer backend for NIIMBOT B1 & D110 label printers.
+
+URI format:
+    niimbotbt://b1/<MAC_ADDRESS>
+    niimbotbt://d110/<MAC_ADDRESS>
+    (Use colon-free hex for CUPS compatibility, e.g. niimbotbt://b1/AABBCCDDEEFF.)
+
+Renders incoming PDF / PostScript / image data to a 203 dpi 1-bit monochrome
+PNG sized to the printer's printable width (384px for B1, 96px for D110),
+writes the PNG + JSON sidecar atomically to /data/spool/<queue_name>/ (with
+60-second SHA-256 deduplication), and exits 0 immediately with zero Bluetooth
+calls.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlparse
+
+# Allow importing vendored niimbot_client module
+_LIB_DIR = "/usr/local/lib/niimbot"
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+try:
+    from niimbot_client import MODEL_SPECS, prepare_monochrome_image
+except ImportError:
+    MODEL_SPECS = {
+        "b1": {
+            "name": "NIIMBOT B1",
+            "max_width": 384,
+            "queue": "NIIMBOT_B1",
+            "printer_type": "niimbot_b1",
+        },
+        "d110": {
+            "name": "NIIMBOT D110",
+            "max_width": 96,
+            "queue": "NIIMBOT_D110",
+            "printer_type": "niimbot_d110",
+        },
+    }
+    prepare_monochrome_image = None
+
+CUPS_BACKEND_OK = 0
+CUPS_BACKEND_FAILED = 1
+
+CHUNK_SIZE = 4096
+DEDUP_WINDOW_S = 60
+OPTIONS_PATH = "/data/options.json"
+SPOOL_ROOT = "/data/spool"
+RECENT_JOBS_PATH = "/run/mt610-recent-jobs.json"
+
+MAC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
+SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]")
+
+
+def log(msg: str) -> None:
+    sys.stderr.write(f"{msg}\n")
+    sys.stderr.flush()
+
+
+def normalize_mac(raw: str) -> str | None:
+    compact = raw.strip().replace(":", "").replace("-", "").upper()
+    if MAC_HEX_RE.match(compact):
+        return ":".join(compact[i:i + 2] for i in range(0, 12, 2))
+    return None
+
+
+def load_options() -> dict:
+    try:
+        with open(OPTIONS_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        return {}
+
+
+def parse_device_uri(uri: str) -> tuple[str, str]:
+    """Return (model, normalized_mac) for niimbotbt://<model>/<MAC>."""
+    parsed = urlparse(uri)
+    if parsed.scheme.lower() != "niimbotbt":
+        raise ValueError(f"Unsupported URI scheme in '{uri}' (expected niimbotbt://)")
+
+    model = (parsed.netloc or "").strip().lower()
+    if model not in MODEL_SPECS:
+        raise ValueError(f"Unsupported NIIMBOT model '{model}' in URI '{uri}'")
+
+    mac_part = (parsed.path or "").strip("/")
+    mac = normalize_mac(mac_part)
+    if not mac:
+        raise ValueError(f"Invalid Bluetooth MAC address in URI '{uri}'")
+
+    return model, mac
+
+
+def discovery() -> int:
+    opts = load_options()
+    for opt_key, model in (("niimbot_b1_mac", "b1"), ("niimbot_d110_mac", "d110")):
+        raw = str(opts.get(opt_key) or "").strip()
+        if not raw:
+            continue
+        mac = normalize_mac(raw)
+        if not mac:
+            log(f"WARNING: Ignoring invalid {opt_key} '{raw}' in {OPTIONS_PATH}")
+            continue
+        spec = MODEL_SPECS[model]
+        uri_mac = mac.replace(":", "")
+        model_upper = model.upper()
+        print(
+            f'direct niimbotbt://{model}/{uri_mac} "{spec["name"]}" '
+            f'"{spec["name"]} Bluetooth ({mac})" "MFG:NIIMBOT;MDL:{model_upper};"'
+        )
+    return CUPS_BACKEND_OK
+
+
+def is_duplicate_job(spool_dir: str, digest: str, now_ts: float) -> str | None:
+    try:
+        for name in os.listdir(spool_dir):
+            if not name.endswith(".json"):
+                continue
+            meta_path = os.path.join(spool_dir, name)
+            try:
+                with open(meta_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                if isinstance(data, dict) and data.get("sha256") == digest:
+                    stem, _ = os.path.splitext(name)
+                    if os.path.isfile(os.path.join(spool_dir, f"{stem}.png")):
+                        return f"already queued as {stem}.png"
+            except (OSError, json.JSONDecodeError):
+                continue
+    except OSError:
+        pass
+
+    try:
+        with open(RECENT_JOBS_PATH, "r", encoding="utf-8") as fh:
+            recent = json.load(fh)
+        if isinstance(recent, list):
+            for entry in recent:
+                if not isinstance(entry, dict):
+                    continue
+                ts = float(entry.get("printed_at_ts") or 0)
+                if entry.get("sha256") == digest and (now_ts - ts) <= DEDUP_WINDOW_S:
+                    return f"already printed {int(max(0, now_ts - ts))}s ago"
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError):
+        pass
+    return None
+
+
+def _drain_stream(src, dst_path: str) -> int:
+    total = 0
+    with open(dst_path, "wb") as dst:
+        while True:
+            chunk = src.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            dst.write(chunk)
+            total += len(chunk)
+    return total
+
+
+def _render_to_png_bytes(input_path: str, model: str) -> bytes:
+    """Render PDF / PostScript / image file to a 203 dpi 1-bit monochrome PNG."""
+    from PIL import Image
+
+    with open(input_path, "rb") as fh:
+        header = fh.read(16)
+
+    with tempfile.TemporaryDirectory() as workdir:
+        raster_path = input_path
+        if header.startswith(b"%PDF-"):
+            out_prefix = os.path.join(workdir, "page")
+            res = subprocess.run(
+                ["pdftoppm", "-png", "-r", "203", "-gray", "-singlefile", input_path, out_prefix],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            candidate = f"{out_prefix}.png"
+            if res.returncode == 0 and os.path.isfile(candidate):
+                raster_path = candidate
+            else:
+                gs_out = os.path.join(workdir, "page_gs.png")
+                gs_res = subprocess.run(
+                    [
+                        "gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
+                        "-sDEVICE=pnggray", "-r203",
+                        "-dFirstPage=1", "-dLastPage=1",
+                        f"-sOutputFile={gs_out}", input_path,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                if gs_res.returncode == 0 and os.path.isfile(gs_out):
+                    raster_path = gs_out
+                else:
+                    raise RuntimeError(f"PDF rasterization failed: {res.stderr.strip() or gs_res.stderr.strip()}")
+        elif header.startswith(b"%!"):
+            gs_out = os.path.join(workdir, "page_ps.png")
+            gs_res = subprocess.run(
+                [
+                    "gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
+                    "-sDEVICE=pnggray", "-r203",
+                    "-dFirstPage=1", "-dLastPage=1",
+                    f"-sOutputFile={gs_out}", input_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if gs_res.returncode == 0 and os.path.isfile(gs_out):
+                raster_path = gs_out
+            else:
+                raise RuntimeError(f"PostScript rasterization failed: {gs_res.stderr.strip()}")
+
+        with Image.open(raster_path) as img:
+            mono = prepare_monochrome_image(img, model)
+            buf = io.BytesIO()
+            mono.save(buf, format="PNG")
+            return buf.getvalue()
+
+
+def main() -> int:
+    if len(sys.argv) == 1:
+        return discovery()
+
+    if len(sys.argv) not in (6, 7):
+        log(f"Usage: {sys.argv[0]} job-id user title copies options [file]")
+        return CUPS_BACKEND_FAILED
+
+    raw_job_id = sys.argv[1]
+    safe_job_id = SAFE_NAME_RE.sub("", raw_job_id) or "0"
+    device_uri = os.environ.get("DEVICE_URI", "").strip()
+
+    # Always drain stdin to EOF so upstream filters never hit SIGPIPE.
+    owns_tmp = False
+    try:
+        if len(sys.argv) == 7:
+            input_path = sys.argv[6]
+            input_bytes = os.path.getsize(input_path)
+        else:
+            fd, input_path = tempfile.mkstemp(prefix="niimbot_in_")
+            os.close(fd)
+            owns_tmp = True
+            input_bytes = _drain_stream(sys.stdin.buffer, input_path)
+
+        if input_bytes == 0:
+            log(f"INFO: Empty print job {raw_job_id} (0 bytes); nothing to spool.")
+            return CUPS_BACKEND_OK
+
+        try:
+            model, mac = parse_device_uri(device_uri)
+        except ValueError as exc:
+            log(f"WARNING: {exc}")
+            return CUPS_BACKEND_OK
+
+        spec = MODEL_SPECS[model]
+        queue_name = SAFE_NAME_RE.sub("", os.environ.get("PRINTER", "") or spec["queue"]) or spec["queue"]
+        spool_dir = os.path.join(SPOOL_ROOT, queue_name)
+        os.makedirs(spool_dir, exist_ok=True)
+
+        try:
+            png_bytes = _render_to_png_bytes(input_path, model)
+        except Exception as exc:
+            log(f"WARNING: Failed to render job {raw_job_id} for {queue_name}: {exc}")
+            return CUPS_BACKEND_OK
+
+        digest = hashlib.sha256(png_bytes).hexdigest()
+        dup_reason = is_duplicate_job(spool_dir, digest, time.time())
+        if dup_reason:
+            log("STATE: -connecting-to-device,-offline-report")
+            log(
+                f"WARNING: Deduplicated retry for {queue_name} job {raw_job_id} "
+                f"(sha256={digest[:12]}, {len(png_bytes)} bytes; {dup_reason})."
+            )
+            return CUPS_BACKEND_OK
+
+        unix_ms = int(time.time() * 1000)
+        png_path = os.path.join(spool_dir, f"{unix_ms}_job{safe_job_id}.png")
+        png_tmp = f"{png_path}.tmp"
+        json_path = os.path.join(spool_dir, f"{unix_ms}_job{safe_job_id}.json")
+        json_tmp = f"{json_path}.tmp"
+
+        metadata = {
+            "job_id": raw_job_id,
+            "user": sys.argv[2],
+            "title": sys.argv[3],
+            "size_bytes": len(png_bytes),
+            "sha256": digest,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "printer_type": spec["printer_type"],
+            "model": model,
+            "mac": mac,
+            "queue": queue_name,
+        }
+
+        try:
+            with open(json_tmp, "w", encoding="utf-8") as jfh:
+                json.dump(metadata, jfh)
+                jfh.flush()
+                os.fsync(jfh.fileno())
+            os.rename(json_tmp, json_path)
+
+            with open(png_tmp, "wb") as pfh:
+                pfh.write(png_bytes)
+                pfh.flush()
+                os.fsync(pfh.fileno())
+            os.rename(png_tmp, png_path)
+        except OSError as exc:
+            for p in (json_tmp, png_tmp, json_path, png_path):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            log(f"WARNING: Failed to spool {queue_name} job {raw_job_id}: {exc}")
+            return CUPS_BACKEND_OK
+
+        log("STATE: -connecting-to-device,-offline-report")
+        log(
+            f"WARNING: Spooled {queue_name} job {raw_job_id} ({len(png_bytes)} bytes) to "
+            f"{queue_name}/{os.path.basename(png_path)} for Bluetooth delivery."
+        )
+        return CUPS_BACKEND_OK
+    finally:
+        if owns_tmp:
+            try:
+                os.unlink(input_path)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

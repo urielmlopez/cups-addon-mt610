@@ -1,8 +1,8 @@
 ---
-version: 1.6.4
+version: 1.7.1
 slug: cups_mt610
-name: "CUPS Print Server (MT610)"
-description: "CUPS + AirPrint print server with iDPRT MT610 USB & Bluetooth driver (Debian/QEMU)"
+name: "AirPrint Hub"
+description: "Wireless AirPrint & Bluetooth print server for thermal and label printers (iDPRT MT610, NIIMBOT B1 & D110)"
 url: https://github.com/urielmlopez/cups-addon-mt610
 arch:
   - aarch64
@@ -14,8 +14,7 @@ usb: true
 ingress: true
 ingress_port: 8099
 panel_icon: "mdi:printer"
-panel_title: "MT610 Print Server"
-webui: "http://[HOST]:[PORT:631]"
+panel_title: "AirPrint Hub"
 map:
   - app_config:rw
 init: false
@@ -30,9 +29,13 @@ options:
   admin_password: "admin"
   printer_driver_deb: ""
   bluetooth_mac: ""
+  niimbot_b1_mac: ""
+  niimbot_d110_mac: ""
 schema:
   admin_username: str
   admin_password: password
   printer_driver_deb: str
   bluetooth_mac: str?
+  niimbot_b1_mac: str?
+  niimbot_d110_mac: str?
 startup: services
