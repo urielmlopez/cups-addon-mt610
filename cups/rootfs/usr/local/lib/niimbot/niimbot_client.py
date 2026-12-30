@@ -310,6 +310,7 @@ class NiimbotRFCOMMClient:
         self.model = model_key
         self.spec = MODEL_SPECS[model_key]
         self.protocol = str(self.spec.get("protocol") or model_key)
+        self.active_framing = self.protocol
         self._log_fn = log_fn
         self.io_timeout = float(io_timeout)
         self._recv_buf = b""
@@ -363,6 +364,7 @@ class NiimbotRFCOMMClient:
                     break
                 if not chunk:
                     break
+                self._record_rx_hex(chunk)
                 # Keep buffer bounded
                 self._recv_buf = (self._recv_buf + chunk)[-2048:]
         except OSError:
@@ -476,14 +478,14 @@ class NiimbotRFCOMMClient:
         return self.transceive(
             NiimbotPacket(CMD_SET_LABEL_DENSITY, bytes((clamped,))),
             step="set_label_density",
-            wait_ack=(self.protocol != "b1"),
+            wait_ack=(self.protocol not in ("b1", "d110")),
         )
 
     def set_label_type(self, label_type: int) -> NiimbotPacket | None:
         return self.transceive(
             NiimbotPacket(CMD_SET_LABEL_TYPE, bytes((label_type & 0xFF,))),
             step="set_label_type",
-            wait_ack=(self.protocol != "b1"),
+            wait_ack=(self.protocol not in ("b1", "d110")),
         )
 
     def allow_print_clear(self) -> NiimbotPacket | None:
@@ -492,14 +494,24 @@ class NiimbotRFCOMMClient:
             step="allow_print_clear",
         )
 
+    def start_print_classic(self, timeout: float = 1.5) -> NiimbotPacket | None:
+        # Classic NIIMBOT D110 expects 1-byte PrintStart: 0x01 -> ACK 0x02.
+        return self.transceive(
+            NiimbotPacket(CMD_START_PRINT, b"\x01"),
+            timeout=timeout,
+            step="start_print",
+        )
+
+    def start_print_b1(self, total_pages: int = 1) -> NiimbotPacket | None:
+        # NIIMBOT B1 / newer D110-M firmware expects 7-byte PrintStart:
+        # [totalPages(2), 0x00, 0x00, 0x00, 0x00, pageColor(1)=0]
+        payload = struct.pack(">H4BB", max(1, total_pages), 0, 0, 0, 0, 0)
+        return self.transceive(NiimbotPacket(CMD_START_PRINT, payload), step="start_print")
+
     def start_print(self, total_pages: int = 1) -> NiimbotPacket | None:
         if self.protocol == "b1":
-            # NIIMBOT B1 newer firmware expects 7-byte PrintStart:
-            # [totalPages(2), 0x00, 0x00, 0x00, 0x00, pageColor(1)=0]
-            payload = struct.pack(">H4BB", max(1, total_pages), 0, 0, 0, 0, 0)
-            return self.transceive(NiimbotPacket(CMD_START_PRINT, payload), step="start_print")
-        # NIIMBOT D110 expects 1-byte PrintStart: 0x01
-        return self.transceive(NiimbotPacket(CMD_START_PRINT, b"\x01"), step="start_print")
+            return self.start_print_b1(total_pages=total_pages)
+        return self.start_print_classic()
 
     def start_page_print(self) -> NiimbotPacket | None:
         return self.transceive(
@@ -507,14 +519,20 @@ class NiimbotRFCOMMClient:
             step="start_page_print",
         )
 
-    def set_dimension(self, height: int, width: int, copies: int = 1) -> NiimbotPacket | None:
-        if self.protocol == "b1":
-            # NIIMBOT B1 expects 6-byte SetPageSize: [height(2), width(2), copies(2)]
-            payload = struct.pack(">HHH", height, width, max(1, copies))
-            return self.transceive(NiimbotPacket(CMD_SET_DIMENSION, payload), step="set_dimension")
-        # NIIMBOT D110 expects 4-byte SetPageSize: [height(2), width(2)]
+    def set_dimension_classic(self, height: int, width: int) -> NiimbotPacket | None:
+        # Classic NIIMBOT D110 expects 4-byte SetPageSize: [height(2), width(2)]
         payload = struct.pack(">HH", height, width)
         return self.transceive(NiimbotPacket(CMD_SET_DIMENSION, payload), step="set_dimension")
+
+    def set_dimension_b1(self, height: int, width: int, copies: int = 1) -> NiimbotPacket | None:
+        # NIIMBOT B1 / D110-M expects 6-byte SetPageSize: [height(2), width(2), copies(2)]
+        payload = struct.pack(">HHH", height, width, max(1, copies))
+        return self.transceive(NiimbotPacket(CMD_SET_DIMENSION, payload), step="set_dimension")
+
+    def set_dimension(self, height: int, width: int, copies: int = 1) -> NiimbotPacket | None:
+        if self.protocol == "b1":
+            return self.set_dimension_b1(height, width, copies=copies)
+        return self.set_dimension_classic(height, width)
 
     def set_quantity(self, quantity: int = 1) -> NiimbotPacket | None:
         payload = struct.pack(">H", max(1, quantity))
@@ -545,36 +563,59 @@ class NiimbotRFCOMMClient:
         # Reset print-job byte counter so a prior probe never marks a failed job as printed.
         self.bytes_sent = 0
         max_width = int(self.spec["max_width"])
-        # Preserve already-sized 1-bit PNGs (e.g. 320x240 for Label40x30) without re-padding.
-        if img.mode == "1" and 0 < img.width <= max_width and img.width % 8 == 0 and img.height > 0:
+        if self.model == "d110":
+            # Always enforce exact 96 px width (12 bytes/row) for NIIMBOT D110.
+            if img.mode == "1" and img.width == 96 and img.height > 0:
+                mono = img
+            else:
+                mono = prepare_monochrome_image(img, "d110", rotation=0)
+        elif img.mode == "1" and 0 < img.width <= max_width and img.width % 8 == 0 and img.height > 0:
+            # Preserve already-sized 1-bit PNGs (e.g. 320x240 for Label40x30) without re-padding.
             mono = img
         else:
             mono = prepare_monochrome_image(img, self.model, rotation=0)
         self.last_black_pixel_pct = compute_black_pixel_pct(mono)
 
+        lo = int(self.spec.get("min_density", 1))
+        hi = int(self.spec.get("max_density", 5))
         label_type = int(self.spec["label_type"])
-        use_density = int(density if density is not None else self.spec["density"])
+        use_density = max(lo, min(hi, int(density if density is not None else self.spec["density"])))
         packets = encode_image_packets(mono)
         self.rows_sent = 0
         self.rows_total = len(packets)
 
         if self.protocol == "b1":
             # NIIMBOT B1 sequence (384px max, density 1-5, 7B start_print, 6B set_dimension)
+            self.active_framing = "b1"
             self.set_label_density(use_density)
             self.set_label_type(label_type)
-            self.start_print(total_pages=1)
+            self.start_print_b1(total_pages=1)
             self.start_page_print()
-            self.set_dimension(mono.height, mono.width, copies=quantity)
+            self.set_dimension_b1(mono.height, mono.width, copies=quantity)
         else:
-            # NIIMBOT D110 sequence (96px max, density 1-3, 1B start_print, allow_print_clear,
-            # 4B set_dimension, explicit set_quantity)
-            self.set_label_type(label_type)
+            # NIIMBOT D110 (96px = 12B/row, density 1-3): auto-detect Classic D110 vs.
+            # newer D110-M (B1-style) framing by probing 1-byte start_print (0x01).
             self.set_label_density(use_density)
-            self.start_print(total_pages=1)
-            self.allow_print_clear()
-            self.start_page_print()
-            self.set_dimension(mono.height, mono.width, copies=quantity)
-            self.set_quantity(quantity)
+            self.set_label_type(label_type)
+            resp = self.start_print_classic(timeout=1.5)
+            if resp is not None and resp.pkt_type == 0x02:
+                self.active_framing = "d110_classic"
+                self._log(
+                    f"NIIMBOT [d110] 1-byte start_print ACK 0x02 ({resp.data.hex()}); "
+                    "using Classic D110 framing."
+                )
+                self.allow_print_clear()
+                self.start_page_print()
+                self.set_dimension_classic(mono.height, mono.width)
+            else:
+                self.active_framing = "d110_m_b1"
+                self._log(
+                    "NIIMBOT [d110] No 0x02 ACK to 1-byte start_print within 1.5s; "
+                    "switching to B1/D110-M framing."
+                )
+                self.start_print_b1(total_pages=1)
+                self.start_page_print()
+                self.set_dimension_b1(mono.height, mono.width, copies=quantity)
 
         self.last_step = "rows_sent"
         for idx, pkt in enumerate(packets):
@@ -617,6 +658,7 @@ class NiimbotBLEClient:
         self.model = model_key
         self.spec = MODEL_SPECS[model_key]
         self.protocol = str(self.spec.get("protocol") or model_key)
+        self.active_framing = self.protocol
         self._log_fn = log_fn
         self.io_timeout = float(io_timeout)
         self._recv_buf = b""
