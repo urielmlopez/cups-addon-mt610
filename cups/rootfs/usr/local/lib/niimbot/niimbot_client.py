@@ -51,12 +51,12 @@ PAPER_SIZE_PX: dict[str, tuple[int, int]] = {
     "Label50x80": (384, 640),
     "Label40x20": (320, 160),
     "Label30x20": (240, 160),
-    "Label12x40": (96, 320),
-    "Label12x30": (96, 240),
-    "Label15x30": (96, 240),
-    "Label12x22": (96, 176),
-    "Label40x12": (96, 320),
-    "Label30x12": (96, 240),
+    "Label12x40": (96, 296),
+    "Label12x30": (96, 220),
+    "Label15x30": (96, 220),
+    "Label12x22": (96, 160),
+    "Label40x12": (96, 296),
+    "Label30x12": (96, 220),
 }
 _PAPER_SIZE_PX_LOWER: dict[str, tuple[int, int]] = {k.lower(): v for k, v in PAPER_SIZE_PX.items()}
 

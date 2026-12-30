@@ -509,22 +509,27 @@ NIIMBOT_D110_MAC=$(jq -r '.niimbot_d110_mac // empty' /data/options.json 2>/dev/
             lpadmin -p "$queue" -o printer-error-policy=abort-job || true
         done < <(lpstat -v 2>/dev/null | awk '/(mt610bt|niimbotbt):\/\// { sub(/:$/, "", $3); print $3 }')
 
-        # Re-apply persisted per-printer settings (display_name, paper_size)
+        # Re-apply persisted per-printer settings (display_name, paper_size, filtered PPDs)
         SETTINGS_FILE="$CONFIG_DIR/printer_settings.json"
         if [ -f "$SETTINGS_FILE" ]; then
-            while IFS= read -r qname; do
-                [ -n "$qname" ] || continue
-                disp=$(jq -r --arg q "$qname" '.[$q].display_name // empty' "$SETTINGS_FILE" 2>/dev/null || true)
-                psize=$(jq -r --arg q "$qname" '.[$q].paper_size // empty' "$SETTINGS_FILE" 2>/dev/null || true)
-                if [ -n "$disp" ]; then
-                    echo "Applying display name '${disp}' to queue '${qname}'..."
-                    lpadmin -p "$qname" -D "$disp" || true
-                fi
-                if [ -n "$psize" ]; then
-                    echo "Applying default media '${psize}' to queue '${qname}'..."
-                    lpadmin -p "$qname" -o "PageSize=${psize}" -o "media-default=${psize}" || true
-                fi
-            done < <(jq -r 'keys[]' "$SETTINGS_FILE" 2>/dev/null || true)
+            if [ -x /usr/local/bin/cups-dashboard.py ]; then
+                echo "Re-applying persisted printer settings and filtered PPDs..."
+                /usr/local/bin/cups-dashboard.py --apply-settings || true
+            else
+                while IFS= read -r qname; do
+                    [ -n "$qname" ] || continue
+                    disp=$(jq -r --arg q "$qname" '.[$q].display_name // empty' "$SETTINGS_FILE" 2>/dev/null || true)
+                    psize=$(jq -r --arg q "$qname" '.[$q].paper_size // empty' "$SETTINGS_FILE" 2>/dev/null || true)
+                    if [ -n "$disp" ]; then
+                        echo "Applying display name '${disp}' to queue '${qname}'..."
+                        lpadmin -p "$qname" -D "$disp" || true
+                    fi
+                    if [ -n "$psize" ]; then
+                        echo "Applying default media '${psize}' to queue '${qname}'..."
+                        lpadmin -p "$qname" -o "PageSize=${psize}" -o "media-default=${psize}" || true
+                    fi
+                done < <(jq -r 'keys[]' "$SETTINGS_FILE" 2>/dev/null || true)
+            fi
         fi
     fi
 ) &

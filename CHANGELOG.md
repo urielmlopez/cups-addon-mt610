@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.7.8] — 2026-12-29
+
+- Add per-printer **Enabled AirPrint Paper Sizes** filtering
+  (`cups-dashboard.py`, `cups.sh`):
+  - Keep master PPD templates untouched in `/usr/share/cups/model/` and store
+    `enabled_paper_sizes` per printer in `/config/printer_settings.json`.
+  - Add an **Enabled AirPrint Paper Sizes** checkbox list in each printer's
+    **Settings** modal (always enforcing at least one checked size) and keep
+    the **Default Paper / Label Size** dropdown synced to only checked sizes.
+  - On save (`POST api/printers/<name>/settings`), generate
+    `/tmp/<queue>_filtered.ppd` stripping `*PageSize`, `*PageRegion`,
+    `*ImageableArea`, `*PaperDimension`, and localized size entries for
+    unchecked sizes, update all four `*Default*` directives to the chosen
+    default, and apply via
+    `lpadmin -p <queue> -P /tmp/<queue>_filtered.ppd -o PageSize=<default> -o media-default=<default>`.
+  - Add `cups-dashboard.py --apply-settings` and invoke it on startup in
+    `cups.sh` so filtered PPDs stay active across container restarts and
+    add-on updates.
+- Trim **NIIMBOT D110** printable feed lengths to stop labels crossing the gap
+  sensor (`niimbot_client.py`, `niimbotbt`, `cups-dashboard.py`):
+  - `Label12x40` → `96×296 px` (from `320 px`), `Label12x30` → `96×220 px`
+    (from `240 px`), `Label15x30` → `96×220 px`, `Label12x22` → `96×160 px`
+    (from `176 px`), `Label40x12` → `96×296 px`, and `Label30x12` → `96×220 px`.
+  - Give the D110 **Print Test Page** graphic a 4 px white margin on all sides
+    with auto-fitted text inside the trimmed canvas.
+
 ## [1.7.7] — 2026-12-29
 
 - Switch **NIIMBOT D110** back to direct **Classic Bluetooth RFCOMM**
