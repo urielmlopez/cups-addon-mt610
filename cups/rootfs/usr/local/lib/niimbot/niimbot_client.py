@@ -1,14 +1,18 @@
-"""Lightweight NIIMBOT B1 & D110 RFCOMM protocol client.
+"""Lightweight NIIMBOT B1 & D110 RFCOMM and BLE GATT protocol client.
 
 Framing format:
     [0x55, 0x55] [CMD] [LEN] [DATA...] [XOR_CHECKSUM] [0xAA, 0xAA]
 
-Uses an already-connected AF_BLUETOOTH / BTPROTO_RFCOMM socket owned by the
-caller so the spooler can manage timeouts, hci0 auto-healing, and teardown.
+RFCOMM uses an already-connected AF_BLUETOOTH / BTPROTO_RFCOMM socket owned by
+the caller so the spooler can manage timeouts, hci0 auto-healing, and teardown.
+NiimbotBLEClient provides an automatic BLE GATT fallback (via bleak) for D110
+units that do not respond over Classic RFCOMM.
 """
 
 from __future__ import annotations
 
+import asyncio
+import os
 import socket
 import struct
 import time
@@ -38,6 +42,28 @@ MODEL_SPECS: dict[str, dict] = {
     },
 }
 
+# Exact 203 dpi printable canvas dimensions (width_px across head, height_px along feed)
+PAPER_SIZE_PX: dict[str, tuple[int, int]] = {
+    "Label50x30": (384, 240),
+    "Label40x30": (320, 240),
+    "Label50x50": (384, 400),
+    "Label50x80": (384, 640),
+    "Label40x20": (320, 160),
+    "Label30x20": (240, 160),
+    "Label12x40": (96, 320),
+    "Label12x30": (96, 240),
+    "Label15x30": (96, 240),
+    "Label12x22": (96, 176),
+    "Label40x12": (96, 320),
+    "Label30x12": (96, 240),
+}
+_PAPER_SIZE_PX_LOWER: dict[str, tuple[int, int]] = {k.lower(): v for k, v in PAPER_SIZE_PX.items()}
+
+DEFAULT_PAPER_SIZE: dict[str, str] = {
+    "b1": "Label50x30",
+    "d110": "Label12x40",
+}
+
 # Standard NIIMBOT command opcodes
 CMD_START_PRINT = 0x01
 CMD_START_PAGE_PRINT = 0x03
@@ -46,13 +72,40 @@ CMD_SET_QUANTITY = 0x15
 CMD_ALLOW_PRINT_CLEAR = 0x20
 CMD_SET_LABEL_DENSITY = 0x21
 CMD_SET_LABEL_TYPE = 0x23
+CMD_GET_INFO = 0x40
 CMD_PRINT_EMPTY_ROW = 0x84
 CMD_PRINT_BITMAP_ROW = 0x85
 CMD_GET_PRINT_STATUS = 0xA3
+CMD_HEARTBEAT = 0xDC
 CMD_END_PAGE_PRINT = 0xE3
 CMD_END_PRINT = 0xF3
 
+# NIIMBOT BLE GATT identifiers
+NIIMBOT_BLE_SERVICE_UUID = "e7810a71-73ae-499d-8c15-faa9aef0c3f2"
+NIIMBOT_BLE_CHAR_UUID = "bef8d6c9-9c21-4c9e-b632-bd58c1009f9f"
+HOST_DBUS_SOCKET = "/run/dbus/system_bus_socket"
+
 IO_TIMEOUT_S = 5.0
+
+
+def resolve_canvas_size(model: str, paper_size: str | None = None) -> tuple[int, int]:
+    """Return exact (width_px, height_px) at 203 dpi for the given model and paper size."""
+    model_key = model.lower()
+    spec = MODEL_SPECS[model_key]
+    max_width = int(spec["max_width"])
+
+    dims: tuple[int, int] | None = None
+    if paper_size:
+        dims = _PAPER_SIZE_PX_LOWER.get(str(paper_size).strip().lower())
+    if dims is None:
+        default_key = DEFAULT_PAPER_SIZE.get(model_key, "Label50x30")
+        dims = PAPER_SIZE_PX.get(default_key, (max_width, 240))
+
+    width_px = min(int(dims[0]), max_width)
+    # Round down to a multiple of 8 for byte-packed thermal rows.
+    width_px = max(8, (width_px // 8) * 8)
+    height_px = max(8, int(dims[1]))
+    return width_px, height_px
 
 
 class NiimbotPacket:
@@ -106,18 +159,19 @@ class NiimbotPacket:
         return f"NiimbotPacket(type=0x{self.pkt_type:02X}, data={self.data.hex()})"
 
 
-def prepare_monochrome_image(img, model: str, rotation: int = 0):
-    """Convert any PIL Image to a 1-bit monochrome bitmap sized to model width.
+def prepare_monochrome_image(img, model: str, rotation: int = 0, paper_size: str | None = None):
+    """Convert any PIL Image to a 1-bit monochrome bitmap at exact label canvas size.
 
     - Composites RGBA/LA/palette-with-transparency onto solid white (#FFFFFF).
-    - Applies explicit clockwise rotation (90/180/270), or auto-rotates narrow
-      landscape labels when rotation == 0.
+    - Applies explicit clockwise rotation (90/180/270), or auto-rotates landscape
+      content 90° for narrow vertical tape (e.g. D110 96x320) when rotation == 0.
+    - Scales with ImageOps.contain() and centers on a solid white (width_px, height_px)
+      canvas matching the selected paper size at 203 dpi (e.g. 384x240 for Label50x30).
     - Thresholds cleanly at L < 180 = black (0 in PIL '1' mode), else white (255).
     """
-    from PIL import Image
+    from PIL import Image, ImageOps
 
-    spec = MODEL_SPECS[model.lower()]
-    max_width = int(spec["max_width"])
+    target_w, target_h = resolve_canvas_size(model, paper_size)
 
     if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
         rgba = img.convert("RGBA")
@@ -131,19 +185,17 @@ def prepare_monochrome_image(img, model: str, rotation: int = 0):
     if rot in (90, 180, 270):
         # PIL rotate() is counter-clockwise; negate for clockwise degrees.
         gray = gray.rotate(-rot, expand=True, fillcolor=255)
-    elif gray.width > max_width and gray.height <= max_width:
-        # Auto-rotate landscape labels for narrow printheads (e.g. D110 40x12mm).
+    elif target_w < target_h and gray.width > gray.height:
+        # Auto-rotate landscape labels for narrow printheads (e.g. D110 96x320).
         gray = gray.rotate(90, expand=True, fillcolor=255)
 
-    if gray.width > max_width:
-        scale = max_width / float(gray.width)
-        new_h = max(1, int(round(gray.height * scale)))
-        resampling = getattr(Image, "Resampling", Image).LANCZOS
-        gray = gray.resize((max_width, new_h), resampling)
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+    fitted = ImageOps.contain(gray, (target_w, target_h), method=resampling)
 
-    canvas = Image.new("L", (max_width, gray.height), 255)
-    offset_x = (max_width - gray.width) // 2
-    canvas.paste(gray, (offset_x, 0))
+    canvas = Image.new("L", (target_w, target_h), 255)
+    offset_x = (target_w - fitted.width) // 2
+    offset_y = (target_h - fitted.height) // 2
+    canvas.paste(fitted, (offset_x, offset_y))
 
     mono = canvas.point(lambda p: 0 if p < 180 else 255, mode="1")
     return mono
@@ -222,12 +274,21 @@ class NiimbotRFCOMMClient:
         self.io_timeout = float(io_timeout)
         self._recv_buf = b""
         self.bytes_sent = 0
+        self.acks_received = 0
+        self.rx_hex_log: list[str] = []
         self.last_black_pixel_pct = 0.0
         self.last_step = "init"
         self.rows_sent = 0
         self.rows_total = 0
         # Enforce strict read/write timeout immediately so recv()/send() never hang.
         self._enforce_timeout()
+
+    def _record_rx_hex(self, data: bytes) -> None:
+        if data and len(self.rx_hex_log) < 12:
+            self.rx_hex_log.append(data[:64].hex())
+
+    def rx_hex_summary(self) -> str:
+        return ",".join(self.rx_hex_log[:6]) if self.rx_hex_log else "none"
 
     def _log(self, msg: str) -> None:
         if self._log_fn is not None:
@@ -269,12 +330,58 @@ class NiimbotRFCOMMClient:
         finally:
             self._enforce_timeout()
 
+    def probe_rfcomm(self, timeout: float = 2.0) -> tuple[bool, bytes]:
+        """Send heartbeat (0xDC) and get_info (0x40) probes and log any raw hex received.
+
+        Does NOT leave probe bytes counted in self.bytes_sent.
+        """
+        saved_bytes_sent = self.bytes_sent
+        raw_received = b""
+        try:
+            for label, pkt in (
+                ("heartbeat", NiimbotPacket(CMD_HEARTBEAT, b"\x01")),
+                ("get_info", NiimbotPacket(CMD_GET_INFO, b"\x08")),
+            ):
+                self.last_step = f"probe_{label}"
+                self._send_raw(pkt.to_bytes())
+                deadline = time.monotonic() + max(0.2, min(self.io_timeout, float(timeout)))
+                while time.monotonic() < deadline:
+                    remaining = max(0.05, deadline - time.monotonic())
+                    self._enforce_timeout(remaining)
+                    try:
+                        chunk = self.sock.recv(1024)
+                    except (TimeoutError, socket.timeout):
+                        break
+                    if not chunk:
+                        break
+                    raw_received += chunk
+                    self._record_rx_hex(chunk)
+                    if len(raw_received) >= 7:
+                        break
+                if raw_received:
+                    self._log(
+                        f"NIIMBOT [{self.model}] RFCOMM probe ({label}, cmd=0x{pkt.pkt_type:02X}) "
+                        f"received {len(raw_received)} byte(s): {raw_received[:64].hex()}"
+                    )
+                    self.acks_received += 1
+                    break
+                self._log(
+                    f"NIIMBOT [{self.model}] RFCOMM probe ({label}, cmd=0x{pkt.pkt_type:02X}) "
+                    f"received 0 bytes (timeout={timeout:.1f}s)."
+                )
+            self._drain_rx()
+        finally:
+            self.bytes_sent = saved_bytes_sent
+            self._enforce_timeout()
+        return bool(raw_received), raw_received
+
     def transceive(
         self,
         pkt: NiimbotPacket,
         response_offset: int = 1,
         timeout: float = 3.0,
         step: str | None = None,
+        wait_ack: bool = True,
     ) -> NiimbotPacket | None:
         if step:
             self.last_step = step
@@ -283,11 +390,17 @@ class NiimbotRFCOMMClient:
         bounded_timeout = max(0.1, min(self.io_timeout, float(timeout)))
         self._send_raw(pkt.to_bytes())
 
+        if not wait_ack:
+            time.sleep(0.03)
+            self._drain_rx()
+            return None
+
         deadline = time.monotonic() + bounded_timeout
         try:
             while time.monotonic() < deadline:
                 parsed, self._recv_buf = NiimbotPacket.parse_from_buffer(self._recv_buf)
                 if parsed is not None:
+                    self.acks_received += 1
                     if parsed.pkt_type == expected_type or parsed.pkt_type == 0xDB:
                         return parsed
                     continue
@@ -305,6 +418,7 @@ class NiimbotRFCOMMClient:
                     return None
                 if not chunk:
                     return None
+                self._record_rx_hex(chunk)
                 self._recv_buf += chunk
         finally:
             self._enforce_timeout()
@@ -322,12 +436,14 @@ class NiimbotRFCOMMClient:
         return self.transceive(
             NiimbotPacket(CMD_SET_LABEL_DENSITY, bytes((clamped,))),
             step="set_label_density",
+            wait_ack=(self.protocol != "b1"),
         )
 
     def set_label_type(self, label_type: int) -> NiimbotPacket | None:
         return self.transceive(
             NiimbotPacket(CMD_SET_LABEL_TYPE, bytes((label_type & 0xFF,))),
             step="set_label_type",
+            wait_ack=(self.protocol != "b1"),
         )
 
     def allow_print_clear(self) -> NiimbotPacket | None:
@@ -386,8 +502,14 @@ class NiimbotRFCOMMClient:
         )
 
     def print_image(self, img, density: int | None = None, quantity: int = 1) -> int:
-        # Ensure exact model width & 1-bit monochrome (preserving pre-rotated PNGs)
-        mono = prepare_monochrome_image(img, self.model, rotation=0)
+        # Reset print-job byte counter so a prior probe never marks a failed job as printed.
+        self.bytes_sent = 0
+        max_width = int(self.spec["max_width"])
+        # Preserve already-sized 1-bit PNGs (e.g. 320x240 for Label40x30) without re-padding.
+        if img.mode == "1" and 0 < img.width <= max_width and img.width % 8 == 0 and img.height > 0:
+            mono = img
+        else:
+            mono = prepare_monochrome_image(img, self.model, rotation=0)
         self.last_black_pixel_pct = compute_black_pixel_pct(mono)
 
         label_type = int(self.spec["label_type"])
@@ -436,3 +558,322 @@ class NiimbotRFCOMMClient:
         self.end_print()
         self.last_step = "complete"
         return self.bytes_sent
+
+
+class NiimbotBLEClient:
+    """BLE GATT client for NIIMBOT D110/B1 printers using bleak."""
+
+    def __init__(
+        self,
+        mac: str,
+        model: str = "d110",
+        log_fn=None,
+        io_timeout: float = IO_TIMEOUT_S,
+    ) -> None:
+        model_key = model.lower()
+        if model_key not in MODEL_SPECS:
+            raise ValueError(f"Unsupported NIIMBOT model: {model}")
+        self.mac = mac.strip().upper()
+        self.model = model_key
+        self.spec = MODEL_SPECS[model_key]
+        self.protocol = str(self.spec.get("protocol") or model_key)
+        self._log_fn = log_fn
+        self.io_timeout = float(io_timeout)
+        self._recv_buf = b""
+        self._rx_event: asyncio.Event | None = None
+        self.bytes_sent = 0
+        self.acks_received = 0
+        self.rx_hex_samples: list[str] = []
+        self.rows_sent = 0
+        self.rows_total = 0
+        self.last_step = "init"
+        self.connected_address: str | None = None
+        self.last_black_pixel_pct = 0.0
+
+    def _log(self, msg: str) -> None:
+        if self._log_fn is not None:
+            self._log_fn(msg)
+
+    def rx_hex_summary(self) -> str:
+        return ",".join(self.rx_hex_samples[:6]) if self.rx_hex_samples else "none"
+
+    @staticmethod
+    def _ensure_host_dbus() -> None:
+        # bleak (dbus-fast) must talk to host BlueZ, NOT the private Avahi/CUPS D-Bus.
+        if os.path.exists(HOST_DBUS_SOCKET):
+            os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+
+    def _on_notify(self, _sender, data: bytearray) -> None:
+        raw = bytes(data)
+        if not raw:
+            return
+        self._recv_buf = (self._recv_buf + raw)[-4096:]
+        if len(self.rx_hex_samples) < 12:
+            self.rx_hex_samples.append(raw[:64].hex())
+        if self._rx_event is not None:
+            self._rx_event.set()
+
+    async def _find_device(self, scan_timeout: float = 8.0):
+        from bleak import BleakScanner
+
+        self._log(f"NIIMBOT [{self.model}] BLE scanning for {self.mac} or {self.model.upper()}-*...")
+        device = await BleakScanner.find_device_by_address(self.mac, timeout=5.0)
+        if device is not None:
+            self._log(
+                f"NIIMBOT [{self.model}] BLE matched address: "
+                f"name={getattr(device, 'name', None)!r} addr={device.address}"
+            )
+            return device
+
+        prefix = f"{self.model.upper()}-"
+        model_token = self.model.upper()
+        service_uuid_l = NIIMBOT_BLE_SERVICE_UUID.lower()
+
+        candidates: list[tuple] = []
+        try:
+            discovered = await BleakScanner.discover(timeout=scan_timeout, return_adv=True)
+            for dev, adv in discovered.values():
+                adv_uuids = [str(u).lower() for u in (getattr(adv, "service_uuids", None) or [])]
+                adv_name = str(getattr(adv, "local_name", None) or getattr(dev, "name", None) or "")
+                candidates.append((dev, adv_name, adv_uuids))
+        except TypeError:
+            discovered_list = await BleakScanner.discover(timeout=scan_timeout)
+            for dev in discovered_list:
+                candidates.append((dev, str(getattr(dev, "name", None) or ""), []))
+
+        # Priority: exact MAC -> name prefix -> name contains model -> service UUID.
+        for dev, name, _uuids in candidates:
+            if str(getattr(dev, "address", "")).upper() == self.mac:
+                self._log(f"NIIMBOT [{self.model}] BLE matched discovered MAC: name={name!r} addr={dev.address}")
+                return dev
+        for dev, name, _uuids in candidates:
+            if name.upper().startswith(prefix):
+                self._log(f"NIIMBOT [{self.model}] BLE matched name prefix: name={name!r} addr={dev.address}")
+                return dev
+        for dev, name, _uuids in candidates:
+            if model_token in name.upper():
+                self._log(f"NIIMBOT [{self.model}] BLE matched model name: name={name!r} addr={dev.address}")
+                return dev
+        for dev, name, uuids in candidates:
+            if service_uuid_l in uuids:
+                self._log(
+                    f"NIIMBOT [{self.model}] BLE matched service UUID {service_uuid_l}: "
+                    f"name={name!r} addr={dev.address}"
+                )
+                return dev
+
+        raise ConnectionError(
+            f"BLE device not found for {self.model.upper()} (mac={self.mac}, prefix={prefix}, "
+            f"service={NIIMBOT_BLE_SERVICE_UUID})"
+        )
+
+    async def _write_bytes(self, client, data: bytes, chunk_size: int) -> None:
+        view = memoryview(data)
+        offset = 0
+        while offset < len(data):
+            chunk = bytes(view[offset:offset + chunk_size])
+            try:
+                await client.write_gatt_char(NIIMBOT_BLE_CHAR_UUID, chunk, response=False)
+            except Exception:
+                await client.write_gatt_char(NIIMBOT_BLE_CHAR_UUID, chunk, response=True)
+            offset += len(chunk)
+            self.bytes_sent += len(chunk)
+
+    async def _transceive(
+        self,
+        client,
+        pkt: NiimbotPacket,
+        chunk_size: int,
+        response_offset: int = 1,
+        timeout: float = 2.0,
+        step: str | None = None,
+    ) -> NiimbotPacket | None:
+        if step:
+            self.last_step = step
+        step_label = step or f"cmd_0x{pkt.pkt_type:02X}"
+        expected_type = (pkt.pkt_type + response_offset) & 0xFF
+        if self._rx_event is not None:
+            self._rx_event.clear()
+        await self._write_bytes(client, pkt.to_bytes(), chunk_size)
+
+        deadline = time.monotonic() + max(0.1, min(self.io_timeout, float(timeout)))
+        while time.monotonic() < deadline:
+            parsed, self._recv_buf = NiimbotPacket.parse_from_buffer(self._recv_buf)
+            if parsed is not None:
+                self.acks_received += 1
+                if parsed.pkt_type == expected_type or parsed.pkt_type == 0xDB:
+                    return parsed
+                continue
+            remaining = max(0.05, deadline - time.monotonic())
+            if self._rx_event is not None:
+                self._rx_event.clear()
+                try:
+                    await asyncio.wait_for(self._rx_event.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+            else:
+                await asyncio.sleep(min(0.05, remaining))
+
+        if step_label != "get_print_status":
+            self._log(
+                f"NIIMBOT [{self.model}] BLE no ACK at step={step_label} "
+                f"(cmd=0x{pkt.pkt_type:02X}, rows_sent={self.rows_sent}/{self.rows_total}); continuing."
+            )
+        return None
+
+    async def _print_image_async(self, img, density: int | None = None, quantity: int = 1) -> int:
+        from bleak import BleakClient
+
+        max_width = int(self.spec["max_width"])
+        if img.mode == "1" and 0 < img.width <= max_width and img.width % 8 == 0 and img.height > 0:
+            mono = img
+        else:
+            mono = prepare_monochrome_image(img, self.model, rotation=0)
+        self.last_black_pixel_pct = compute_black_pixel_pct(mono)
+
+        lo = int(self.spec.get("min_density", 1))
+        hi = int(self.spec.get("max_density", 5))
+        use_density = max(lo, min(hi, int(density if density is not None else self.spec["density"])))
+        label_type = int(self.spec["label_type"])
+        packets = encode_image_packets(mono)
+        self.rows_sent = 0
+        self.rows_total = len(packets)
+        self._recv_buf = b""
+        self._rx_event = asyncio.Event()
+
+        device = await self._find_device()
+        self.connected_address = str(getattr(device, "address", self.mac))
+
+        async with BleakClient(device, timeout=12.0) as client:
+            mtu = getattr(client, "mtu_size", None)
+            if isinstance(mtu, int) and mtu >= 23:
+                chunk_size = max(20, min(mtu - 3, 180))
+            else:
+                chunk_size = 20
+            self._log(
+                f"NIIMBOT [{self.model}] BLE connected to {self.connected_address} "
+                f"(mtu={mtu}, chunk={chunk_size}B, char={NIIMBOT_BLE_CHAR_UUID})"
+            )
+
+            notify_started = False
+            try:
+                await client.start_notify(NIIMBOT_BLE_CHAR_UUID, self._on_notify)
+                notify_started = True
+            except Exception as exc:
+                self._log(f"NIIMBOT [{self.model}] BLE start_notify warning: {exc}")
+
+            try:
+                # Quick heartbeat probe (excluded from print-job bytes_sent).
+                self.bytes_sent = 0
+                hb = await self._transceive(
+                    client,
+                    NiimbotPacket(CMD_HEARTBEAT, b"\x01"),
+                    chunk_size,
+                    timeout=1.5,
+                    step="ble_heartbeat",
+                )
+                if hb is not None:
+                    self._log(
+                        f"NIIMBOT [{self.model}] BLE heartbeat reply: "
+                        f"type=0x{hb.pkt_type:02X} data={hb.data.hex()}"
+                    )
+                elif self.rx_hex_samples:
+                    self._log(
+                        f"NIIMBOT [{self.model}] BLE heartbeat raw rx: {self.rx_hex_summary()}"
+                    )
+
+                self.bytes_sent = 0
+                if self.protocol == "b1":
+                    await self._write_bytes(
+                        client, NiimbotPacket(CMD_SET_LABEL_DENSITY, bytes((use_density,))).to_bytes(), chunk_size
+                    )
+                    await self._write_bytes(
+                        client, NiimbotPacket(CMD_SET_LABEL_TYPE, bytes((label_type & 0xFF,))).to_bytes(), chunk_size
+                    )
+                    start_payload = struct.pack(">H4BB", 1, 0, 0, 0, 0, 0)
+                    await self._transceive(
+                        client, NiimbotPacket(CMD_START_PRINT, start_payload), chunk_size, step="start_print"
+                    )
+                    await self._transceive(
+                        client, NiimbotPacket(CMD_START_PAGE_PRINT, b"\x01"), chunk_size, step="start_page_print"
+                    )
+                    dim_payload = struct.pack(">HHH", mono.height, mono.width, max(1, quantity))
+                    await self._transceive(
+                        client, NiimbotPacket(CMD_SET_DIMENSION, dim_payload), chunk_size, step="set_dimension"
+                    )
+                else:
+                    await self._transceive(
+                        client,
+                        NiimbotPacket(CMD_SET_LABEL_TYPE, bytes((label_type & 0xFF,))),
+                        chunk_size,
+                        step="set_label_type",
+                    )
+                    await self._transceive(
+                        client,
+                        NiimbotPacket(CMD_SET_LABEL_DENSITY, bytes((use_density,))),
+                        chunk_size,
+                        step="set_label_density",
+                    )
+                    await self._transceive(
+                        client, NiimbotPacket(CMD_START_PRINT, b"\x01"), chunk_size, step="start_print"
+                    )
+                    await self._transceive(
+                        client, NiimbotPacket(CMD_ALLOW_PRINT_CLEAR, b"\x01"), chunk_size, step="allow_print_clear"
+                    )
+                    await self._transceive(
+                        client, NiimbotPacket(CMD_START_PAGE_PRINT, b"\x01"), chunk_size, step="start_page_print"
+                    )
+                    dim_payload = struct.pack(">HH", mono.height, mono.width)
+                    await self._transceive(
+                        client, NiimbotPacket(CMD_SET_DIMENSION, dim_payload), chunk_size, step="set_dimension"
+                    )
+                    qty_payload = struct.pack(">H", max(1, quantity))
+                    await self._transceive(
+                        client, NiimbotPacket(CMD_SET_QUANTITY, qty_payload), chunk_size, step="set_quantity"
+                    )
+
+                self.last_step = "rows_sent"
+                for idx, pkt in enumerate(packets):
+                    await self._write_bytes(client, pkt.to_bytes(), chunk_size)
+                    self.rows_sent = idx + 1
+                    if (idx + 1) % 8 == 0:
+                        await asyncio.sleep(0.008)
+
+                await self._transceive(
+                    client, NiimbotPacket(CMD_END_PAGE_PRINT, b"\x01"), chunk_size, step="end_page_print"
+                )
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    resp = await self._transceive(
+                        client,
+                        NiimbotPacket(CMD_GET_PRINT_STATUS, b"\x01"),
+                        chunk_size,
+                        response_offset=0x10,
+                        timeout=1.5,
+                        step="get_print_status",
+                    )
+                    if resp is None:
+                        break
+                    if len(resp.data) >= 3 and resp.data[2] >= 100:
+                        break
+                    await asyncio.sleep(0.25)
+                await self._transceive(
+                    client, NiimbotPacket(CMD_END_PRINT, b"\x01"), chunk_size, timeout=2.0, step="end_print"
+                )
+                self.last_step = "complete"
+                if self.rx_hex_samples:
+                    self._log(
+                        f"NIIMBOT [{self.model}] BLE rx summary "
+                        f"(acks={self.acks_received}): {self.rx_hex_summary()}"
+                    )
+                return self.bytes_sent
+            finally:
+                if notify_started:
+                    try:
+                        await client.stop_notify(NIIMBOT_BLE_CHAR_UUID)
+                    except Exception:
+                        pass
+
+    def print_image(self, img, density: int | None = None, quantity: int = 1) -> int:
+        self._ensure_host_dbus()
+        return asyncio.run(self._print_image_async(img, density=density, quantity=quantity))

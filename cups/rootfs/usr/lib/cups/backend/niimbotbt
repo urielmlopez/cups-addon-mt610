@@ -32,7 +32,13 @@ if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
 try:
-    from niimbot_client import MODEL_SPECS, compute_black_pixel_pct, prepare_monochrome_image
+    from niimbot_client import (
+        DEFAULT_PAPER_SIZE,
+        MODEL_SPECS,
+        PAPER_SIZE_PX,
+        compute_black_pixel_pct,
+        prepare_monochrome_image,
+    )
 except ImportError:
     MODEL_SPECS = {
         "b1": {
@@ -48,6 +54,21 @@ except ImportError:
             "printer_type": "niimbot_d110",
         },
     }
+    PAPER_SIZE_PX = {
+        "Label50x30": (384, 240),
+        "Label40x30": (320, 240),
+        "Label50x50": (384, 400),
+        "Label50x80": (384, 640),
+        "Label40x20": (320, 160),
+        "Label30x20": (240, 160),
+        "Label12x40": (96, 320),
+        "Label12x30": (96, 240),
+        "Label15x30": (96, 240),
+        "Label12x22": (96, 176),
+        "Label40x12": (96, 320),
+        "Label30x12": (96, 240),
+    }
+    DEFAULT_PAPER_SIZE = {"b1": "Label50x30", "d110": "Label12x40"}
     compute_black_pixel_pct = None
     prepare_monochrome_image = None
 
@@ -58,6 +79,7 @@ CHUNK_SIZE = 4096
 DEDUP_WINDOW_S = 60
 OPTIONS_PATH = "/data/options.json"
 SETTINGS_PATH = "/config/printer_settings.json"
+PPD_DIR = "/config/ppd"
 SPOOL_ROOT = "/data/spool"
 RECENT_JOBS_PATH = "/run/mt610-recent-jobs.json"
 PREVIEW_PREFIX = "/run/last_preview_"
@@ -201,7 +223,62 @@ def save_last_preview(queue_name: str, png_bytes: bytes) -> None:
             pass
 
 
-def _render_to_png_bytes(input_path: str, model: str, rotation: int = 0) -> tuple[bytes, float, str]:
+def _canonical_paper_size(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    key = str(raw).strip().strip("'\"").lower()
+    for canonical in PAPER_SIZE_PX:
+        if canonical.lower() == key:
+            return canonical
+    return None
+
+
+def resolve_queue_paper_size(options_str: str, queue_name: str, model: str) -> str:
+    """Resolve active label paper size: CUPS argv[5] -> printer_settings.json -> PPD -> default."""
+    # 1. CUPS job options (PageSize=... or media=...)
+    if options_str:
+        parsed_opts: dict[str, str] = {}
+        for m in re.finditer(r"([A-Za-z0-9_.-]+)=('[^']*'|\"[^\"]*\"|\S+)", options_str):
+            parsed_opts[m.group(1).lower()] = m.group(2).strip("'\"")
+        for opt_key in ("pagesize", "media"):
+            val = parsed_opts.get(opt_key)
+            if not val:
+                continue
+            for token in val.split(","):
+                matched = _canonical_paper_size(token)
+                if matched:
+                    return matched
+
+    # 2. Saved dashboard setting in /config/printer_settings.json
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get(queue_name), dict):
+            matched = _canonical_paper_size(data[queue_name].get("paper_size"))
+            if matched:
+                return matched
+    except (FileNotFoundError, OSError, json.JSONDecodeError):
+        pass
+
+    # 3. Active queue PPD *DefaultPageSize:
+    ppd_path = os.path.join(PPD_DIR, f"{queue_name}.ppd")
+    try:
+        with open(ppd_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("*DefaultPageSize:"):
+                    matched = _canonical_paper_size(line.split(":", 1)[1].strip())
+                    if matched:
+                        return matched
+    except OSError:
+        pass
+
+    # 4. Model default
+    return DEFAULT_PAPER_SIZE.get(model.lower(), "Label50x30")
+
+
+def _render_to_png_bytes(
+    input_path: str, model: str, rotation: int = 0, paper_size: str | None = None
+) -> tuple[bytes, float, str]:
     """Render PDF / PostScript / image file to a 203 dpi 1-bit monochrome PNG.
 
     Returns (png_bytes, black_pixel_pct, dimensions_str).
@@ -263,7 +340,7 @@ def _render_to_png_bytes(input_path: str, model: str, rotation: int = 0) -> tupl
                 raise RuntimeError(f"PostScript rasterization failed: {gs_res.stderr.strip()}")
 
         with Image.open(raster_path) as img:
-            mono = prepare_monochrome_image(img, model, rotation=rotation)
+            mono = prepare_monochrome_image(img, model, rotation=rotation, paper_size=paper_size)
             black_pct = compute_black_pixel_pct(mono) if compute_black_pixel_pct else 0.0
             dims = f"{mono.width}x{mono.height}"
             buf = io.BytesIO()
@@ -311,8 +388,11 @@ def main() -> int:
         os.makedirs(spool_dir, exist_ok=True)
 
         rotation = load_queue_rotation(queue_name)
+        paper_size = resolve_queue_paper_size(sys.argv[5], queue_name, model)
         try:
-            png_bytes, black_pct, dims = _render_to_png_bytes(input_path, model, rotation=rotation)
+            png_bytes, black_pct, dims = _render_to_png_bytes(
+                input_path, model, rotation=rotation, paper_size=paper_size
+            )
         except Exception as exc:
             log(f"WARNING: Failed to render job {raw_job_id} for {queue_name}: {exc}")
             return CUPS_BACKEND_OK
@@ -325,8 +405,8 @@ def main() -> int:
             log("STATE: -connecting-to-device,-offline-report")
             log(
                 f"WARNING: Deduplicated retry for {queue_name} job {raw_job_id} "
-                f"(sha256={digest[:12]}, {len(png_bytes)} bytes, {dims}, "
-                f"black_pixel_pct={black_pct:.2f}%; {dup_reason})."
+                f"(sha256={digest[:12]}, {len(png_bytes)} bytes, paper_size={paper_size}, "
+                f"{dims}, black_pixel_pct={black_pct:.2f}%; {dup_reason})."
             )
             return CUPS_BACKEND_OK
 
@@ -343,6 +423,7 @@ def main() -> int:
             "size_bytes": len(png_bytes),
             "sha256": digest,
             "black_pixel_pct": black_pct,
+            "paper_size": paper_size,
             "dimensions": dims,
             "rotation": rotation,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -376,7 +457,7 @@ def main() -> int:
         log("STATE: -connecting-to-device,-offline-report")
         log(
             f"WARNING: Spooled {queue_name} job {raw_job_id} ({len(png_bytes)} bytes, "
-            f"{dims}, rot={rotation}, black_pixel_pct={black_pct:.2f}%) to "
+            f"paper_size={paper_size}, {dims}, rot={rotation}, black_pixel_pct={black_pct:.2f}%) to "
             f"{queue_name}/{os.path.basename(png_path)} for Bluetooth delivery."
         )
         return CUPS_BACKEND_OK

@@ -22,6 +22,7 @@ RUN \
         libnss-mdns \
         poppler-utils \
         python3 \
+        python3-bleak \
         python3-pil \
         usbutils \
         libcups2 \
