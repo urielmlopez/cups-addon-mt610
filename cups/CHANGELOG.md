@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.7.7] — 2026-12-29
+
+- Switch **NIIMBOT D110** back to direct **Classic Bluetooth RFCOMM**
+  (`mt610-spooler.py`, `niimbot_client.py`):
+  - Remove the `bleak`/BLE GATT subprocess worker path for **NIIMBOT D110**
+    that deadlocked on Home Assistant OS.
+  - Connect directly over `socket.AF_BLUETOOTH` / `BTPROTO_RFCOMM` (defaulting
+    to channel `1` if `sdptool` returns empty, matching **NIIMBOT B1**) with a
+    `5.0s` socket I/O timeout.
+- Auto-detect Classic D110 vs. newer **D110-M (B1-style)** framing over RFCOMM
+  (`niimbot_client.py`):
+  - Enforce exact `96 px` width (`12` bytes/row) and density `1–3` for D110.
+  - Skip blocking ACK waits on `set_label_density` (`0x21`) and
+    `set_label_type` (`0x23`) while recording drained RX hex ACKs.
+  - Probe 1-byte `start_print` (`0x01`): on a `0x02` ACK, use Classic D110
+    framing (`allow_print_clear` `0x20`, `start_page_print` `0x03`, 4-byte
+    `set_dimension(height, 96)`, `0x85` rows, `end_page_print`, `get_print_status`,
+    `end_print`); if no `0x02` ACK arrives within `1.5s`, switch automatically
+    to **B1/D110-M framing** (7-byte `start_print`, `start_page_print`, 6-byte
+    `set_dimension(height, 96, 1)`, `0x85` rows, `end_page_print`,
+    `get_print_status`, `end_print`).
+  - Log `transport=RFCOMM`, active framing mode, and `rx=...` hex ACKs cleanly
+    for every B1 and D110 job.
+
 ## [1.7.6] — 2026-12-29
 
 - Add **Floyd-Steinberg dithering** for photos on **NIIMBOT B1 & D110**

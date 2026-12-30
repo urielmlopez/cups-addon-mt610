@@ -27,7 +27,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
@@ -36,14 +35,13 @@ if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
 try:
-    from niimbot_client import MODEL_SPECS, NiimbotBLEClient, NiimbotRFCOMMClient
+    from niimbot_client import MODEL_SPECS, NiimbotRFCOMMClient
 except ImportError:
     MODEL_SPECS = {
         "b1": {"name": "NIIMBOT B1", "max_width": 384, "density": 3, "label_type": 1, "queue": "NIIMBOT_B1"},
         "d110": {"name": "NIIMBOT D110", "max_width": 96, "density": 2, "label_type": 1, "queue": "NIIMBOT_D110"},
     }
     NiimbotRFCOMMClient = None
-    NiimbotBLEClient = None
 
 OPTIONS_PATH = "/data/options.json"
 SETTINGS_PATH = "/config/printer_settings.json"
@@ -64,7 +62,6 @@ DEFAULT_CHANNEL = 1
 CONNECT_TIMEOUT_S = 12
 SEND_TIMEOUT_S = 60
 NIIMBOT_IO_TIMEOUT_S = 5.0
-BLE_WORKER_TIMEOUT_S = 25.0
 SDP_TIMEOUT_S = 8
 POST_SDP_SETTLE_S = 0.5
 ECONNRESET_RETRY_DELAY_S = 1.0
@@ -630,15 +627,13 @@ def load_printer_settings(queue: str | None) -> dict:
 
 def stream_niimbot_png(
     sock: socket.socket, path: str, model: str, queue: str | None = None
-) -> tuple[int, Exception | None, bool, str]:
+) -> tuple[int, Exception | None, str, str]:
     """Stream a rendered monochrome PNG label to a NIIMBOT B1 or D110 over RFCOMM.
 
-    Returns (bytes_sent, send_exc, probe_zero_ack, rx_hex_summary).
-    For D110, probes RFCOMM with heartbeat (0xDC) / get_info (0x40) first so
-    units that return 0 ACKs immediately fall back to BLE GATT without stalling.
+    Returns (bytes_sent, send_exc, rx_hex_summary, active_framing).
     """
     if NiimbotRFCOMMClient is None:
-        return 0, RuntimeError("niimbot_client module not available"), False, "none"
+        return 0, RuntimeError("niimbot_client module not available"), "none", model
     from PIL import Image
 
     settings = load_printer_settings(queue)
@@ -648,17 +643,11 @@ def stream_niimbot_png(
         density = int(raw_darkness) if raw_darkness is not None else int(spec.get("density", 3))
     except (TypeError, ValueError):
         density = int(spec.get("density", 3))
+    lo = int(spec.get("min_density", 1))
+    hi = int(spec.get("max_density", 5))
+    density = max(lo, min(hi, density))
 
     client = NiimbotRFCOMMClient(sock, model=model, log_fn=log, io_timeout=NIIMBOT_IO_TIMEOUT_S)
-    if model == "d110":
-        try:
-            got_reply, _raw = client.probe_rfcomm(timeout=2.0)
-        except (OSError, TimeoutError, Exception) as exc:
-            log(f"Warning: NIIMBOT D110 RFCOMM probe failed ({exc}); triggering BLE GATT fallback.")
-            return 0, exc, True, client.rx_hex_summary()
-        if not got_reply:
-            return 0, None, True, client.rx_hex_summary()
-
     try:
         with Image.open(path) as img:
             log(
@@ -669,170 +658,11 @@ def stream_niimbot_png(
     except (OSError, TimeoutError, Exception) as exc:
         log(
             f"Warning: NIIMBOT {model.upper()} error at step={client.last_step} "
-            f"(rows_sent={client.rows_sent}/{client.rows_total}, bytes_sent={client.bytes_sent}): {exc}"
+            f"(framing={client.active_framing}, rows_sent={client.rows_sent}/{client.rows_total}, "
+            f"bytes_sent={client.bytes_sent}): {exc}"
         )
-        return client.bytes_sent, exc, False, client.rx_hex_summary()
-    return client.bytes_sent, None, False, client.rx_hex_summary()
-
-
-def _write_ble_result(result_path: str | None, payload: dict) -> None:
-    if not result_path:
-        return
-    tmp = f"{result_path}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
-        os.replace(tmp, result_path)
-    except OSError as exc:
-        log(f"Warning: could not write BLE worker result {result_path}: {exc}")
-
-
-def run_ble_worker(job_json_path: str) -> int:
-    """Isolated subprocess entrypoint for bleak BLE scan + GATT printing."""
-    def _worker_exit(signum, _frame):
-        log(f"BLE worker received signal {signum}; exiting.")
-        sys.exit(143)
-
-    signal.signal(signal.SIGTERM, _worker_exit)
-    signal.signal(signal.SIGINT, _worker_exit)
-
-    os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = HOST_DBUS_ADDRESS
-
-    try:
-        with open(job_json_path, "r", encoding="utf-8") as fh:
-            job = json.load(fh)
-    except Exception as exc:
-        log(f"BLE worker failed to read job JSON {job_json_path}: {exc}")
-        return 1
-
-    mac = str(job.get("mac") or "")
-    path = str(job.get("path") or "")
-    model = str(job.get("model") or "d110")
-    density = job.get("density")
-    io_timeout = float(job.get("io_timeout") or NIIMBOT_IO_TIMEOUT_S)
-    result_path = job.get("result_path")
-
-    if NiimbotBLEClient is None:
-        err = "NiimbotBLEClient (bleak) is not available"
-        _write_ble_result(
-            result_path,
-            {"ok": False, "bytes_sent": 0, "error": err, "rx_summary": "none", "last_step": "init"},
-        )
-        return 1
-
-    from PIL import Image
-
-    client = NiimbotBLEClient(mac, model=model, log_fn=log, io_timeout=io_timeout)
-    try:
-        with Image.open(path) as img:
-            log(
-                f"Sending NIIMBOT {model.upper()} label via BLE worker "
-                f"({img.width}x{img.height}, density={density}, protocol={client.protocol})..."
-            )
-            client.print_image(img, density=density)
-        _write_ble_result(
-            result_path,
-            {
-                "ok": True,
-                "bytes_sent": client.bytes_sent,
-                "error": None,
-                "rx_summary": client.rx_hex_summary(),
-                "last_step": client.last_step,
-                "rows_sent": client.rows_sent,
-                "rows_total": client.rows_total,
-            },
-        )
-        return 0
-    except Exception as exc:
-        log(
-            f"Warning: NIIMBOT {model.upper()} BLE error at step={client.last_step} "
-            f"(rows_sent={client.rows_sent}/{client.rows_total}, bytes_sent={client.bytes_sent}): {exc}"
-        )
-        _write_ble_result(
-            result_path,
-            {
-                "ok": False,
-                "bytes_sent": client.bytes_sent,
-                "error": str(exc) or exc.__class__.__name__,
-                "rx_summary": client.rx_hex_summary(),
-                "last_step": client.last_step,
-                "rows_sent": client.rows_sent,
-                "rows_total": client.rows_total,
-            },
-        )
-        return 1
-
-
-def stream_niimbot_ble(
-    mac: str,
-    path: str,
-    model: str,
-    queue: str | None = None,
-    on_connected=None,
-    worker_timeout: float = BLE_WORKER_TIMEOUT_S,
-) -> tuple[int, Exception | None, str]:
-    """Run BLE scan + GATT print inside an isolated subprocess with hard timeout.
-
-    Returns (bytes_sent, send_exc, rx_hex_summary).
-    """
-    _ = on_connected  # Subprocess streams live milestone logs directly to stdout.
-    settings = load_printer_settings(queue)
-    spec = MODEL_SPECS.get(model, {})
-    raw_darkness = settings.get("darkness")
-    try:
-        density = int(raw_darkness) if raw_darkness is not None else int(spec.get("density", 2))
-    except (TypeError, ValueError):
-        density = int(spec.get("density", 2))
-
-    env = _host_dbus_env(PYTHONUNBUFFERED="1")
-
-    with tempfile.TemporaryDirectory(prefix="niimbot_ble_") as tmpdir:
-        job_json_path = os.path.join(tmpdir, "job.json")
-        result_path = os.path.join(tmpdir, "result.json")
-        payload = {
-            "mac": mac,
-            "path": path,
-            "model": model,
-            "queue": queue,
-            "density": density,
-            "io_timeout": NIIMBOT_IO_TIMEOUT_S,
-            "result_path": result_path,
-        }
-        with open(job_json_path, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
-
-        cmd = [sys.executable, os.path.abspath(__file__), "--ble-worker", job_json_path]
-        rc, _out, _err, timed_out, stopped = _run_interruptible_subprocess(
-            cmd, timeout=worker_timeout, env=env, capture_output=False
-        )
-
-        result_data: dict = {}
-        try:
-            with open(result_path, "r", encoding="utf-8") as fh:
-                loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                result_data = loaded
-        except (FileNotFoundError, OSError, json.JSONDecodeError):
-            result_data = {}
-
-        bytes_sent = int(result_data.get("bytes_sent") or 0)
-        rx_summary = str(result_data.get("rx_summary") or "none")
-
-        if stopped:
-            return bytes_sent, InterruptedError("Spooler shutting down"), rx_summary
-        if timed_out:
-            log(
-                f"Warning: NIIMBOT {model.upper()} BLE worker timed out after {worker_timeout:.0f}s "
-                "(killed subprocess); moving on to other printers."
-            )
-            return bytes_sent, TimeoutError(f"BLE worker timed out after {worker_timeout:.0f}s"), rx_summary
-
-        err_msg = result_data.get("error")
-        if err_msg:
-            return bytes_sent, RuntimeError(str(err_msg)), rx_summary
-        if rc != 0:
-            return bytes_sent, RuntimeError(f"BLE worker exited with code {rc}"), rx_summary
-        return bytes_sent, None, rx_summary
+        return client.bytes_sent, exc, client.rx_hex_summary(), client.active_framing
+    return client.bytes_sent, None, client.rx_hex_summary(), client.active_framing
 
 
 def _resolve_job_target(job_meta: dict, configured: dict[str, str]) -> tuple[str, str | None, str]:
@@ -948,83 +778,6 @@ def process_job(
     def can_reset_bt() -> bool:
         return last_bt_reset_ts is None or (time.monotonic() - last_bt_reset_ts) >= BT_RESET_COOLDOWN_S
 
-    # Use BLE GATT FIRST for dual-mode NIIMBOT D110 so BlueZ never caches the
-    # shared MAC (e.g. 06:15:EA:F7:A8:C1) as Classic BR/EDR before BLE scanning.
-    ble_attempted = False
-    ble_fail_reason: str | None = None
-    if model == "d110" and not _stop_event.is_set():
-        ble_attempted = True
-        log(f"Attempting BLE GATT first for {printer_name} ({mac})...")
-
-        def _mark_ble_printing() -> None:
-            write_status(
-                state="printing",
-                queued_count=pending_count,
-                current_job=job_meta,
-                last_printed_at=last_printed_at,
-                last_error=None,
-                active_printer=printer_name,
-                active_mac=mac,
-            )
-
-        ble_bytes, ble_exc, ble_rx = stream_niimbot_ble(
-            mac, path, "d110", queue=printer_name, on_connected=_mark_ble_printing
-        )
-        if ble_bytes > 0:
-            if ble_exc is not None:
-                log(
-                    f"Warning: BLE send[{ptype}](bytes_sent={ble_bytes}): {ble_exc} for {filename}; "
-                    "removing job to prevent duplicate printing."
-                )
-            record_recent_job(job_meta.get("sha256"))
-            remove_spool_file(path)
-            printed_at = utc_now_iso()
-            ps["consecutive_failures"] = 0
-            ps["next_retry_at"] = 0.0
-            ps["last_offline_count"] = None
-            ps["last_offline_log_ts"] = 0.0
-            log(
-                f"Printed [{ptype}] {filename} ({ble_bytes} bytes) cleanly "
-                f"via BLE GATT (transport=BLE GATT, rx={ble_rx})."
-            )
-            remaining = len(list_pending_jobs())
-            write_status(
-                state="idle" if remaining == 0 else "waiting_for_printer",
-                queued_count=remaining,
-                current_job=None,
-                last_printed_at=printed_at,
-                last_error=None,
-                active_printer=None,
-                active_mac=None,
-            )
-            return "printed", printed_at, None, last_bt_reset_ts
-
-        if _stop_event.is_set() or isinstance(ble_exc, InterruptedError):
-            return "stopping", last_printed_at, None, last_bt_reset_ts
-
-        ble_fail_reason = getattr(ble_exc, "strerror", None) or str(ble_exc) or "BLE GATT failed"
-        if isinstance(ble_exc, TimeoutError):
-            # Hard timeout already killed the hung BLE worker: immediately back off
-            # this printer so other printers run on the very same round-robin pass.
-            now = time.monotonic()
-            ps["consecutive_failures"] += 1
-            ps["last_offline_count"] = pending_count
-            ps["last_offline_log_ts"] = now
-            ps["next_retry_at"] = now + OFFLINE_RETRY_S
-            phase_err = f"{ptype} BLE GATT: {ble_fail_reason}"
-            write_status(
-                state="waiting_for_printer",
-                queued_count=pending_count,
-                current_job=job_meta,
-                last_printed_at=last_printed_at,
-                last_error=phase_err,
-                active_printer=printer_name,
-                active_mac=mac,
-            )
-            return "offline", last_printed_at, phase_err, last_bt_reset_ts
-
-        log(f"NIIMBOT D110 BLE GATT failed ({ble_fail_reason}); falling back to Classic RFCOMM...")
-
     if _stop_event.is_set():
         return "stopping", last_printed_at, None, last_bt_reset_ts
 
@@ -1069,53 +822,6 @@ def process_job(
         err_no = getattr(conn_exc, "errno", None)
         reason = getattr(conn_exc, "strerror", None) or str(conn_exc) or conn_exc.__class__.__name__
         is_ealready = err_no == errno.EALREADY or "already in progress" in str(conn_exc).lower()
-
-        # For D110, try BLE GATT fallback only if BLE wasn't already tried first.
-        if model == "d110" and not ble_attempted and not is_ealready and not _stop_event.is_set():
-            queue_name = str(job_meta.get("queue") or "NIIMBOT_D110")
-            log(f"D110 RFCOMM connect failed ({reason}); attempting BLE GATT fallback...")
-            write_status(
-                state="printing",
-                queued_count=pending_count,
-                current_job=job_meta,
-                last_printed_at=last_printed_at,
-                last_error=None,
-                active_printer=printer_name,
-                active_mac=mac,
-            )
-            ble_bytes, ble_exc, ble_rx = stream_niimbot_ble(mac, path, "d110", queue=queue_name)
-            if ble_bytes > 0:
-                if ble_exc is not None:
-                    log(
-                        f"Warning: BLE send[{ptype}](bytes_sent={ble_bytes}): {ble_exc} for {filename}; "
-                        "removing job to prevent duplicate printing."
-                    )
-                record_recent_job(job_meta.get("sha256"))
-                remove_spool_file(path)
-                printed_at = utc_now_iso()
-                ps["consecutive_failures"] = 0
-                ps["next_retry_at"] = 0.0
-                ps["last_offline_count"] = None
-                ps["last_offline_log_ts"] = 0.0
-                log(
-                    f"Printed [{ptype}] {filename} ({ble_bytes} bytes) cleanly "
-                    f"via BLE GATT (transport=BLE GATT, rx={ble_rx})."
-                )
-                remaining = len(list_pending_jobs())
-                write_status(
-                    state="idle" if remaining == 0 else "waiting_for_printer",
-                    queued_count=remaining,
-                    current_job=None,
-                    last_printed_at=printed_at,
-                    last_error=None,
-                    active_printer=None,
-                    active_mac=None,
-                )
-                return "printed", printed_at, None, last_bt_reset_ts
-            ble_reason = getattr(ble_exc, "strerror", None) or str(ble_exc) or "BLE GATT failed"
-            reason = f"{reason}; BLE GATT: {ble_reason}"
-        elif ble_fail_reason:
-            reason = f"BLE GATT: {ble_fail_reason}; RFCOMM: {reason}"
 
         ps["consecutive_failures"] += 1
 
@@ -1190,21 +896,21 @@ def process_job(
 
     bytes_sent = 0
     send_exc: Exception | None = None
-    probe_zero_ack = False
     rx_summary = "none"
+    active_framing = model
     transport = f"RFCOMM channel {channel}"
     try:
         if model in ("b1", "d110"):
             sock.settimeout(NIIMBOT_IO_TIMEOUT_S)
             queue_name = str(job_meta.get("queue") or ("NIIMBOT_B1" if model == "b1" else "NIIMBOT_D110"))
-            bytes_sent, send_exc, probe_zero_ack, rx_summary = stream_niimbot_png(
+            bytes_sent, send_exc, rx_summary, active_framing = stream_niimbot_png(
                 sock, path, model, queue=queue_name
             )
         else:
             sock.settimeout(SEND_TIMEOUT_S)
             bytes_sent, send_exc = stream_file(sock, path)
 
-        if not probe_zero_ack and send_exc is None and bytes_sent > 0:
+        if send_exc is None and bytes_sent > 0:
             try:
                 sock.shutdown(socket.SHUT_WR)
             except (OSError, TimeoutError) as exc:
@@ -1213,7 +919,7 @@ def process_job(
                     f"(ch={channel}, bytes_sent={bytes_sent}/{file_size}): {exc}"
                 )
             _sleep_interruptible(POST_SEND_FLUSH_S)
-        elif not probe_zero_ack and send_exc is not None and bytes_sent > 0:
+        elif send_exc is not None and bytes_sent > 0:
             err_no = getattr(send_exc, "errno", None)
             reason = getattr(send_exc, "strerror", None) or str(send_exc)
             log(
@@ -1232,22 +938,6 @@ def process_job(
             record_recent_job(job_meta.get("sha256"))
             remove_spool_file(path)
 
-    # D110 returned 0 ACKs to RFCOMM heartbeat/get_info probe: fall back to BLE GATT
-    # only if BLE wasn't already attempted first.
-    if model == "d110" and not ble_attempted and probe_zero_ack and bytes_sent == 0 and not _stop_event.is_set():
-        queue_name = str(job_meta.get("queue") or "NIIMBOT_D110")
-        log("NIIMBOT D110 RFCOMM probe returned 0 ACKs; falling back to BLE GATT...")
-        bytes_sent, send_exc, rx_summary = stream_niimbot_ble(mac, path, "d110", queue=queue_name)
-        transport = "BLE GATT"
-        if bytes_sent > 0:
-            if send_exc is not None:
-                log(
-                    f"Warning: BLE send[{ptype}](bytes_sent={bytes_sent}): {send_exc} for {filename}; "
-                    "removing job to prevent duplicate printing."
-                )
-            record_recent_job(job_meta.get("sha256"))
-            remove_spool_file(path)
-
     if bytes_sent > 0:
         printed_at = utc_now_iso()
         ps["last_offline_count"] = None
@@ -1255,7 +945,7 @@ def process_job(
         if model in ("b1", "d110"):
             log(
                 f"Printed [{ptype}] {filename} ({bytes_sent} bytes) cleanly "
-                f"via {transport} (transport={'BLE GATT' if transport == 'BLE GATT' else 'RFCOMM'}, rx={rx_summary})."
+                f"via {transport} (transport=RFCOMM, framing={active_framing}, rx={rx_summary})."
             )
         else:
             log(f"Printed [{ptype}] {filename} ({bytes_sent} bytes) cleanly via {transport}.")
@@ -1276,8 +966,6 @@ def process_job(
 
     err_no = getattr(send_exc, "errno", None)
     err_reason = getattr(send_exc, "strerror", None) or str(send_exc) or "send failed"
-    if ble_fail_reason:
-        err_reason = f"BLE GATT: {ble_fail_reason}; RFCOMM: {err_reason}"
     phase_err = f"{ptype} send(ch={channel}, bytes_sent=0): {err_reason}"
     now = time.monotonic()
     should_log = (
@@ -1332,8 +1020,8 @@ def main() -> int:
     desc = ", ".join(f"{k}={v}" for k, v in configured.items())
     log(
         f"Started multi-printer Bluetooth spooler ({desc}; "
-        f"timeout={CONNECT_TIMEOUT_S}s, ble_worker_timeout={BLE_WORKER_TIMEOUT_S:.0f}s, "
-        f"chunk={CHUNK_SIZE}B, auto_reset_after={BT_RESET_AFTER_FAILS} fails, "
+        f"timeout={CONNECT_TIMEOUT_S}s, chunk={CHUNK_SIZE}B, "
+        f"auto_reset_after={BT_RESET_AFTER_FAILS} fails, "
         f"cooldown={BT_RESET_COOLDOWN_S}s, scheduling=round-robin)."
     )
 
@@ -1442,6 +1130,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 3 and sys.argv[1] == "--ble-worker":
-        sys.exit(run_ble_worker(sys.argv[2]))
     sys.exit(main())
