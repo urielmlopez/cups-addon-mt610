@@ -27,6 +27,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -57,6 +58,7 @@ DEFAULT_CHANNEL = 1
 CONNECT_TIMEOUT_S = 12
 SEND_TIMEOUT_S = 60
 NIIMBOT_IO_TIMEOUT_S = 5.0
+BLE_WORKER_TIMEOUT_S = 25.0
 SDP_TIMEOUT_S = 8
 POST_SDP_SETTLE_S = 0.5
 ECONNRESET_RETRY_DELAY_S = 1.0
@@ -76,12 +78,76 @@ CHANNEL_RE = re.compile(r"Channel:\s*(\d+)", re.IGNORECASE)
 _stop_event = threading.Event()
 _wake_event = threading.Event()
 _manual_retry_requested = False
+_active_lock = threading.Lock()
+_active_proc: subprocess.Popen | None = None
+_active_sock: socket.socket | None = None
+
+
+def _terminate_process(proc: subprocess.Popen, grace_s: float = 0.8) -> None:
+    """Terminate a subprocess (and its POSIX process group) promptly."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+    deadline = time.monotonic() + max(0.1, grace_s)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.wait(timeout=0.05)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _close_active_socket() -> None:
+    with _active_lock:
+        sock = _active_sock
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def _handle_stop(signum, _frame):
     log(f"Received signal {signum}; shutting down spooler.")
     _stop_event.set()
     _wake_event.set()
+    with _active_lock:
+        proc = _active_proc
+        sock = _active_sock
+    if proc is not None and proc.poll() is None:
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except OSError:
+            pass
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
 
 
 def _handle_retry(_signum, _frame):
@@ -95,6 +161,94 @@ def _wait_wakeable(timeout: float) -> None:
     _wake_event.wait(max(0.0, timeout))
     if not _stop_event.is_set():
         _wake_event.clear()
+
+
+def _sleep_interruptible(timeout: float) -> bool:
+    """Sleep up to timeout seconds; return True if interrupted by shutdown."""
+    return _stop_event.wait(max(0.0, timeout))
+
+
+def _run_interruptible_subprocess(
+    cmd: list[str],
+    timeout: float,
+    env: dict[str, str] | None = None,
+    capture_output: bool = True,
+) -> tuple[int, str, str, bool, bool]:
+    """Run subprocess with hard kill timeout and fast SIGTERM abort.
+
+    Returns (returncode, stdout, stderr, timed_out, stopped).
+    """
+    global _active_proc
+
+    if _stop_event.is_set():
+        return -1, "", "", False, True
+
+    popen_kwargs: dict = {
+        "env": env,
+        "text": True,
+        "stdout": subprocess.PIPE if capture_output else None,
+        "stderr": subprocess.PIPE if capture_output else None,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+
+    try:
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+    except FileNotFoundError as exc:
+        return 127, "", str(exc), False, False
+    except OSError as exc:
+        return 1, "", str(exc), False, False
+
+    with _active_lock:
+        _active_proc = proc
+
+    timed_out = False
+    stopped = False
+    stdout = ""
+    stderr = ""
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    try:
+        while proc.poll() is None:
+            if _stop_event.is_set():
+                stopped = True
+                _terminate_process(proc)
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                _terminate_process(proc)
+                break
+            try:
+                if capture_output:
+                    out_c, err_c = proc.communicate(timeout=min(0.2, remaining))
+                    stdout = out_c or ""
+                    stderr = err_c or ""
+                    break
+                proc.wait(timeout=min(0.2, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+
+        if capture_output and not timed_out and not stopped and not stdout and not stderr:
+            try:
+                out_c, err_c = proc.communicate(timeout=0.3)
+                stdout = out_c or ""
+                stderr = err_c or ""
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                pass
+        elif capture_output and (timed_out or stopped):
+            try:
+                out_c, err_c = proc.communicate(timeout=0.2)
+                stdout = out_c or ""
+                stderr = err_c or ""
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                pass
+    finally:
+        with _active_lock:
+            if _active_proc is proc:
+                _active_proc = None
+
+    rc = proc.returncode if proc.returncode is not None else -1
+    return rc, stdout, stderr, timed_out, stopped
 
 
 def log(msg: str) -> None:
@@ -310,49 +464,32 @@ def reset_bluetooth_adapter(reason: str) -> bool:
     if os.path.exists(HOST_DBUS_SOCKET):
         env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
 
-    try:
-        r_off = subprocess.run(
-            ["bluetoothctl", "power", "off"],
-            capture_output=True,
-            text=True,
-            timeout=8,
-            env=env,
-            check=False,
-        )
-        time.sleep(BT_RESET_POWER_SLEEP_S)
-        r_on = subprocess.run(
-            ["bluetoothctl", "power", "on"],
-            capture_output=True,
-            text=True,
-            timeout=8,
-            env=env,
-            check=False,
-        )
-        time.sleep(BT_RESET_POWER_SLEEP_S)
-        if r_off.returncode == 0 and r_on.returncode == 0:
-            log("Bluetooth adapter reset complete via bluetoothctl.")
-            return True
-        err = (r_on.stderr or r_off.stderr or r_on.stdout or r_off.stdout or "").strip()
-        log(f"Warning: bluetoothctl power cycle returned non-zero ({err}); trying hciconfig hci0 reset.")
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
-        log(f"Warning: bluetoothctl reset failed ({exc}); trying hciconfig hci0 reset.")
+    rc_off, out_off, err_off, to_off, stopped = _run_interruptible_subprocess(
+        ["bluetoothctl", "power", "off"], timeout=8, env=env, capture_output=True
+    )
+    if stopped or _sleep_interruptible(BT_RESET_POWER_SLEEP_S):
+        return False
+    rc_on, out_on, err_on, to_on, stopped = _run_interruptible_subprocess(
+        ["bluetoothctl", "power", "on"], timeout=8, env=env, capture_output=True
+    )
+    if stopped or _sleep_interruptible(BT_RESET_POWER_SLEEP_S):
+        return False
+    if not to_off and not to_on and rc_off == 0 and rc_on == 0:
+        log("Bluetooth adapter reset complete via bluetoothctl.")
+        return True
+    err = (err_on or err_off or out_on or out_off or ("timeout" if (to_off or to_on) else "")).strip()
+    log(f"Warning: bluetoothctl power cycle returned non-zero ({err}); trying hciconfig hci0 reset.")
 
-    try:
-        r_hci = subprocess.run(
-            ["hciconfig", "hci0", "reset"],
-            capture_output=True,
-            text=True,
-            timeout=8,
-            check=False,
-        )
-        time.sleep(BT_RESET_POWER_SLEEP_S)
-        if r_hci.returncode == 0:
-            log("Bluetooth adapter reset complete via hciconfig hci0 reset.")
-            return True
-        err = (r_hci.stderr or r_hci.stdout or "").strip()
-        log(f"Warning: hciconfig hci0 reset failed (rc={r_hci.returncode}): {err}")
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
-        log(f"Warning: hciconfig hci0 reset failed ({exc}).")
+    rc_hci, out_hci, err_hci, to_hci, stopped = _run_interruptible_subprocess(
+        ["hciconfig", "hci0", "reset"], timeout=8, capture_output=True
+    )
+    if stopped or _sleep_interruptible(BT_RESET_POWER_SLEEP_S):
+        return False
+    if not to_hci and rc_hci == 0:
+        log("Bluetooth adapter reset complete via hciconfig hci0 reset.")
+        return True
+    err = (err_hci or out_hci or ("timeout" if to_hci else "")).strip()
+    log(f"Warning: hciconfig hci0 reset failed (rc={rc_hci}): {err}")
     return False
 
 
@@ -361,18 +498,12 @@ def lookup_rfcomm_channel(mac: str) -> tuple[int, bool, bool]:
 
     Returns (channel, discovered_via_sdp, hit_ealready). Falls back to DEFAULT_CHANNEL (1).
     """
-    try:
-        result = subprocess.run(
-            ["sdptool", "search", "--bdaddr", mac, "SP"],
-            capture_output=True,
-            text=True,
-            timeout=SDP_TIMEOUT_S,
-            check=False,
-        )
-        output = result.stdout or ""
-        combined = f"{output}\n{result.stderr or ''}"
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    rc, output, stderr, timed_out, stopped = _run_interruptible_subprocess(
+        ["sdptool", "search", "--bdaddr", mac, "SP"], timeout=SDP_TIMEOUT_S, capture_output=True
+    )
+    if rc == 127 or timed_out or stopped:
         return DEFAULT_CHANNEL, False, False
+    combined = f"{output}\n{stderr}"
 
     hit_ealready = bool(re.search(r"(Operation already in progress|EALREADY)", combined, re.IGNORECASE))
 
@@ -402,17 +533,10 @@ def check_bluez_pairing(mac: str) -> str | None:
         return None
     env = os.environ.copy()
     env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
-    try:
-        res = subprocess.run(
-            ["bluetoothctl", "info", mac],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            env=env,
-            check=False,
-        )
-        out = res.stdout or ""
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+    rc, out, _err, timed_out, stopped = _run_interruptible_subprocess(
+        ["bluetoothctl", "info", mac], timeout=5, env=env, capture_output=True
+    )
+    if rc == 127 or timed_out or stopped:
         return None
 
     if not out.strip() or "not available" in out.lower():
@@ -425,19 +549,11 @@ def check_bluez_pairing(mac: str) -> str | None:
     paired = bool(re.search(r"Paired:\s*yes", out, re.IGNORECASE))
     trusted = bool(re.search(r"Trusted:\s*yes", out, re.IGNORECASE))
     if not trusted:
-        try:
-            t_res = subprocess.run(
-                ["bluetoothctl", "trust", mac],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                env=env,
-                check=False,
-            )
-            if t_res.returncode == 0:
-                return f"Auto-trusted {mac} in host BlueZ."
-        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-            pass
+        t_rc, _t_out, _t_err, t_to, t_stopped = _run_interruptible_subprocess(
+            ["bluetoothctl", "trust", mac], timeout=5, env=env, capture_output=True
+        )
+        if not t_to and not t_stopped and t_rc == 0:
+            return f"Auto-trusted {mac} in host BlueZ."
 
     if not paired:
         return (
@@ -449,13 +565,21 @@ def check_bluez_pairing(mac: str) -> str | None:
 
 
 def _connect_once(mac: str, channel: int) -> tuple[socket.socket | None, Exception | None]:
+    global _active_sock
+    if _stop_event.is_set():
+        return None, InterruptedError("Spooler shutting down")
     sock = None
     try:
         sock = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM)
         sock.settimeout(CONNECT_TIMEOUT_S)
+        with _active_lock:
+            _active_sock = sock
         sock.connect((mac, channel))
         return sock, None
     except (OSError, TimeoutError) as exc:
+        with _active_lock:
+            if _active_sock is sock:
+                _active_sock = None
         if sock is not None:
             try:
                 sock.close()
@@ -550,17 +674,108 @@ def stream_niimbot_png(
     return client.bytes_sent, None, False, client.rx_hex_summary()
 
 
+def _write_ble_result(result_path: str | None, payload: dict) -> None:
+    if not result_path:
+        return
+    tmp = f"{result_path}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp, result_path)
+    except OSError as exc:
+        log(f"Warning: could not write BLE worker result {result_path}: {exc}")
+
+
+def run_ble_worker(job_json_path: str) -> int:
+    """Isolated subprocess entrypoint for bleak BLE scan + GATT printing."""
+    def _worker_exit(signum, _frame):
+        log(f"BLE worker received signal {signum}; exiting.")
+        sys.exit(143)
+
+    signal.signal(signal.SIGTERM, _worker_exit)
+    signal.signal(signal.SIGINT, _worker_exit)
+
+    if os.path.exists(HOST_DBUS_SOCKET):
+        os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+
+    try:
+        with open(job_json_path, "r", encoding="utf-8") as fh:
+            job = json.load(fh)
+    except Exception as exc:
+        log(f"BLE worker failed to read job JSON {job_json_path}: {exc}")
+        return 1
+
+    mac = str(job.get("mac") or "")
+    path = str(job.get("path") or "")
+    model = str(job.get("model") or "d110")
+    density = job.get("density")
+    io_timeout = float(job.get("io_timeout") or NIIMBOT_IO_TIMEOUT_S)
+    result_path = job.get("result_path")
+
+    if NiimbotBLEClient is None:
+        err = "NiimbotBLEClient (bleak) is not available"
+        _write_ble_result(
+            result_path,
+            {"ok": False, "bytes_sent": 0, "error": err, "rx_summary": "none", "last_step": "init"},
+        )
+        return 1
+
+    from PIL import Image
+
+    client = NiimbotBLEClient(mac, model=model, log_fn=log, io_timeout=io_timeout)
+    try:
+        with Image.open(path) as img:
+            log(
+                f"Sending NIIMBOT {model.upper()} label via BLE worker "
+                f"({img.width}x{img.height}, density={density}, protocol={client.protocol})..."
+            )
+            client.print_image(img, density=density)
+        _write_ble_result(
+            result_path,
+            {
+                "ok": True,
+                "bytes_sent": client.bytes_sent,
+                "error": None,
+                "rx_summary": client.rx_hex_summary(),
+                "last_step": client.last_step,
+                "rows_sent": client.rows_sent,
+                "rows_total": client.rows_total,
+            },
+        )
+        return 0
+    except Exception as exc:
+        log(
+            f"Warning: NIIMBOT {model.upper()} BLE error at step={client.last_step} "
+            f"(rows_sent={client.rows_sent}/{client.rows_total}, bytes_sent={client.bytes_sent}): {exc}"
+        )
+        _write_ble_result(
+            result_path,
+            {
+                "ok": False,
+                "bytes_sent": client.bytes_sent,
+                "error": str(exc) or exc.__class__.__name__,
+                "rx_summary": client.rx_hex_summary(),
+                "last_step": client.last_step,
+                "rows_sent": client.rows_sent,
+                "rows_total": client.rows_total,
+            },
+        )
+        return 1
+
+
 def stream_niimbot_ble(
-    mac: str, path: str, model: str, queue: str | None = None, on_connected=None
+    mac: str,
+    path: str,
+    model: str,
+    queue: str | None = None,
+    on_connected=None,
+    worker_timeout: float = BLE_WORKER_TIMEOUT_S,
 ) -> tuple[int, Exception | None, str]:
-    """Stream a rendered monochrome PNG label to a NIIMBOT printer over BLE GATT (bleak).
+    """Run BLE scan + GATT print inside an isolated subprocess with hard timeout.
 
     Returns (bytes_sent, send_exc, rx_hex_summary).
     """
-    if NiimbotBLEClient is None:
-        return 0, RuntimeError("NiimbotBLEClient (bleak) is not available"), "none"
-    from PIL import Image
-
+    _ = on_connected  # Subprocess streams live milestone logs directly to stdout.
     settings = load_printer_settings(queue)
     spec = MODEL_SPECS.get(model, {})
     raw_darkness = settings.get("darkness")
@@ -569,21 +784,58 @@ def stream_niimbot_ble(
     except (TypeError, ValueError):
         density = int(spec.get("density", 2))
 
-    client = NiimbotBLEClient(mac, model=model, log_fn=log, io_timeout=NIIMBOT_IO_TIMEOUT_S)
-    try:
-        with Image.open(path) as img:
-            log(
-                f"Sending NIIMBOT {model.upper()} label via BLE GATT ({img.width}x{img.height}, "
-                f"density={density}, protocol={client.protocol})..."
-            )
-            client.print_image(img, density=density, on_connected=on_connected)
-    except Exception as exc:
-        log(
-            f"Warning: NIIMBOT {model.upper()} BLE error at step={client.last_step} "
-            f"(rows_sent={client.rows_sent}/{client.rows_total}, bytes_sent={client.bytes_sent}): {exc}"
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    if os.path.exists(HOST_DBUS_SOCKET):
+        env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+
+    with tempfile.TemporaryDirectory(prefix="niimbot_ble_") as tmpdir:
+        job_json_path = os.path.join(tmpdir, "job.json")
+        result_path = os.path.join(tmpdir, "result.json")
+        payload = {
+            "mac": mac,
+            "path": path,
+            "model": model,
+            "queue": queue,
+            "density": density,
+            "io_timeout": NIIMBOT_IO_TIMEOUT_S,
+            "result_path": result_path,
+        }
+        with open(job_json_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+
+        cmd = [sys.executable, os.path.abspath(__file__), "--ble-worker", job_json_path]
+        rc, _out, _err, timed_out, stopped = _run_interruptible_subprocess(
+            cmd, timeout=worker_timeout, env=env, capture_output=False
         )
-        return client.bytes_sent, exc, client.rx_hex_summary()
-    return client.bytes_sent, None, client.rx_hex_summary()
+
+        result_data: dict = {}
+        try:
+            with open(result_path, "r", encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                result_data = loaded
+        except (FileNotFoundError, OSError, json.JSONDecodeError):
+            result_data = {}
+
+        bytes_sent = int(result_data.get("bytes_sent") or 0)
+        rx_summary = str(result_data.get("rx_summary") or "none")
+
+        if stopped:
+            return bytes_sent, InterruptedError("Spooler shutting down"), rx_summary
+        if timed_out:
+            log(
+                f"Warning: NIIMBOT {model.upper()} BLE worker timed out after {worker_timeout:.0f}s "
+                "(killed subprocess); moving on to other printers."
+            )
+            return bytes_sent, TimeoutError(f"BLE worker timed out after {worker_timeout:.0f}s"), rx_summary
+
+        err_msg = result_data.get("error")
+        if err_msg:
+            return bytes_sent, RuntimeError(str(err_msg)), rx_summary
+        if rc != 0:
+            return bytes_sent, RuntimeError(f"BLE worker exited with code {rc}"), rx_summary
+        return bytes_sent, None, rx_summary
 
 
 def _resolve_job_target(job_meta: dict, configured: dict[str, str]) -> tuple[str, str | None, str]:
@@ -595,6 +847,53 @@ def _resolve_job_target(job_meta: dict, configured: dict[str, str]) -> tuple[str
     if ptype == "niimbot_d110":
         return ptype, mac, "d110"
     return "mt610", mac, "mt610"
+
+
+def resolve_printer_key(job_meta: dict, configured: dict[str, str] | None = None) -> str:
+    """Return stable queue/printer identifier for round-robin grouping and backoff."""
+    _ = configured
+    queue = str(job_meta.get("queue") or "").strip()
+    if queue:
+        return queue
+    ptype = str(job_meta.get("printer_type") or "mt610")
+    if ptype == "niimbot_b1":
+        return "NIIMBOT_B1"
+    if ptype == "niimbot_d110":
+        return "NIIMBOT_D110"
+    return "iDPRT_MT610"
+
+
+def group_pending_jobs(
+    pending_paths: list[str], configured: dict[str, str] | None = None
+) -> dict[str, list[str]]:
+    """Group FIFO-sorted pending job paths by target printer queue."""
+    grouped: dict[str, list[str]] = {}
+    for path in pending_paths:
+        meta = read_job_metadata(path)
+        key = resolve_printer_key(meta, configured)
+        grouped.setdefault(key, []).append(path)
+    return grouped
+
+
+def build_round_robin_order(keys: list[str], last_serviced: str | None) -> list[str]:
+    """Return keys rotated so the printer after last_serviced is tried first."""
+    if not keys:
+        return []
+    ordered = sorted(keys)
+    if last_serviced in ordered:
+        idx = (ordered.index(last_serviced) + 1) % len(ordered)
+        return ordered[idx:] + ordered[:idx]
+    return ordered
+
+
+def _new_printer_state() -> dict:
+    return {
+        "cached_channel": None,
+        "consecutive_failures": 0,
+        "last_offline_count": None,
+        "last_offline_log_ts": 0.0,
+        "next_retry_at": 0.0,
+    }
 
 
 def process_job(
@@ -610,9 +909,12 @@ def process_job(
 
     Returns (result, last_printed_at, last_error, last_bt_reset_ts).
     """
+    global _active_sock
+
     filename = os.path.basename(path)
     job_meta = read_job_metadata(path)
     ptype, mac, model = _resolve_job_target(job_meta, configured)
+    printer_name = resolve_printer_key(job_meta, configured)
 
     try:
         file_size = os.path.getsize(path)
@@ -624,34 +926,17 @@ def process_job(
         log(f"Removed empty spool file {filename}.")
         return "empty", last_printed_at, None, last_bt_reset_ts
 
+    ps = mac_state.setdefault(printer_name, _new_printer_state())
+
     if not mac:
         reason = f"no Bluetooth MAC configured for {ptype}"
-        log(f"Warning: skipping {filename} ({reason}).")
+        ps["consecutive_failures"] += 1
+        ps["next_retry_at"] = time.monotonic() + OFFLINE_RETRY_S
+        log(f"Warning: skipping {filename} ({reason}); next retry in {OFFLINE_RETRY_S}s.")
         return "offline", last_printed_at, reason, last_bt_reset_ts
 
-    printer_name = str(
-        job_meta.get("queue")
-        or (
-            "NIIMBOT_B1"
-            if ptype == "niimbot_b1"
-            else "NIIMBOT_D110"
-            if ptype == "niimbot_d110"
-            else "iDPRT_MT610"
-        )
-    )
     job_meta["queue"] = printer_name
     job_meta["mac"] = mac
-
-    ms = mac_state.setdefault(
-        mac,
-        {
-            "cached_channel": None,
-            "consecutive_fails": 0,
-            "last_offline_count": None,
-            "last_offline_log_ts": 0.0,
-            "next_retry_at": 0.0,
-        },
-    )
 
     write_status(
         state="connecting",
@@ -697,10 +982,10 @@ def process_job(
             record_recent_job(job_meta.get("sha256"))
             remove_spool_file(path)
             printed_at = utc_now_iso()
-            ms["consecutive_fails"] = 0
-            ms["next_retry_at"] = 0.0
-            ms["last_offline_count"] = None
-            ms["last_offline_log_ts"] = 0.0
+            ps["consecutive_failures"] = 0
+            ps["next_retry_at"] = 0.0
+            ps["last_offline_count"] = None
+            ps["last_offline_log_ts"] = 0.0
             log(
                 f"Printed [{ptype}] {filename} ({ble_bytes} bytes) cleanly "
                 f"via BLE GATT (transport=BLE GATT, rx={ble_rx})."
@@ -716,26 +1001,53 @@ def process_job(
                 active_mac=None,
             )
             return "printed", printed_at, None, last_bt_reset_ts
+
+        if _stop_event.is_set() or isinstance(ble_exc, InterruptedError):
+            return "stopping", last_printed_at, None, last_bt_reset_ts
+
         ble_fail_reason = getattr(ble_exc, "strerror", None) or str(ble_exc) or "BLE GATT failed"
+        if isinstance(ble_exc, TimeoutError):
+            # Hard timeout already killed the hung BLE worker: immediately back off
+            # this printer so other printers run on the very same round-robin pass.
+            now = time.monotonic()
+            ps["consecutive_failures"] += 1
+            ps["last_offline_count"] = pending_count
+            ps["last_offline_log_ts"] = now
+            ps["next_retry_at"] = now + OFFLINE_RETRY_S
+            phase_err = f"{ptype} BLE GATT: {ble_fail_reason}"
+            write_status(
+                state="waiting_for_printer",
+                queued_count=pending_count,
+                current_job=job_meta,
+                last_printed_at=last_printed_at,
+                last_error=phase_err,
+                active_printer=printer_name,
+                active_mac=mac,
+            )
+            return "offline", last_printed_at, phase_err, last_bt_reset_ts
+
         log(f"NIIMBOT D110 BLE GATT failed ({ble_fail_reason}); falling back to Classic RFCOMM...")
+
+    if _stop_event.is_set():
+        return "stopping", last_printed_at, None, last_bt_reset_ts
 
     ran_sdp = False
     sdp_ealready = False
-    if ms["cached_channel"] is not None:
-        channel = ms["cached_channel"]
+    if ps["cached_channel"] is not None:
+        channel = ps["cached_channel"]
     else:
         channel, discovered, sdp_ealready = lookup_rfcomm_channel(mac)
         ran_sdp = True
         if sdp_ealready and can_reset_bt() and not _stop_event.is_set():
             reset_bluetooth_adapter(f"sdptool EALREADY for {mac}")
             last_bt_reset_ts = time.monotonic()
-            ms["consecutive_fails"] = 0
+            ps["consecutive_failures"] = 0
             channel, discovered, sdp_ealready = lookup_rfcomm_channel(mac)
         if discovered:
-            ms["cached_channel"] = channel
+            ps["cached_channel"] = channel
             log(f"SDP resolved SPP RFCOMM channel {channel} for {mac} ({ptype}).")
-        if POST_SDP_SETTLE_S > 0:
-            time.sleep(POST_SDP_SETTLE_S)
+        if POST_SDP_SETTLE_S > 0 and _sleep_interruptible(POST_SDP_SETTLE_S):
+            return "stopping", last_printed_at, None, last_bt_reset_ts
 
     sock, conn_exc = _connect_once(mac, channel)
 
@@ -749,10 +1061,14 @@ def process_job(
             f"connect(ch={channel}, mac={mac}) hit ECONNRESET right after SDP lookup; "
             f"retrying once in {ECONNRESET_RETRY_DELAY_S}s..."
         )
-        time.sleep(ECONNRESET_RETRY_DELAY_S)
+        if _sleep_interruptible(ECONNRESET_RETRY_DELAY_S):
+            return "stopping", last_printed_at, None, last_bt_reset_ts
         sock, conn_exc = _connect_once(mac, channel)
 
     if sock is None:
+        if _stop_event.is_set() or isinstance(conn_exc, InterruptedError):
+            return "stopping", last_printed_at, None, last_bt_reset_ts
+
         err_no = getattr(conn_exc, "errno", None)
         reason = getattr(conn_exc, "strerror", None) or str(conn_exc) or conn_exc.__class__.__name__
         is_ealready = err_no == errno.EALREADY or "already in progress" in str(conn_exc).lower()
@@ -780,10 +1096,10 @@ def process_job(
                 record_recent_job(job_meta.get("sha256"))
                 remove_spool_file(path)
                 printed_at = utc_now_iso()
-                ms["consecutive_fails"] = 0
-                ms["next_retry_at"] = 0.0
-                ms["last_offline_count"] = None
-                ms["last_offline_log_ts"] = 0.0
+                ps["consecutive_failures"] = 0
+                ps["next_retry_at"] = 0.0
+                ps["last_offline_count"] = None
+                ps["last_offline_log_ts"] = 0.0
                 log(
                     f"Printed [{ptype}] {filename} ({ble_bytes} bytes) cleanly "
                     f"via BLE GATT (transport=BLE GATT, rx={ble_rx})."
@@ -804,23 +1120,25 @@ def process_job(
         elif ble_fail_reason:
             reason = f"BLE GATT: {ble_fail_reason}; RFCOMM: {reason}"
 
-        ms["consecutive_fails"] += 1
+        ps["consecutive_failures"] += 1
 
         if (
             can_reset_bt()
             and not _stop_event.is_set()
-            and (is_ealready or ms["consecutive_fails"] >= BT_RESET_AFTER_FAILS)
+            and (is_ealready or ps["consecutive_failures"] >= BT_RESET_AFTER_FAILS)
         ):
             reset_reason = (
                 f"connect EALREADY (errno {errno.EALREADY}) for {ptype}"
                 if is_ealready
-                else f"{ms['consecutive_fails']} consecutive failed attempts for {ptype} ({reason})"
+                else f"{ps['consecutive_failures']} consecutive failed attempts for {ptype} ({reason})"
             )
             reset_bluetooth_adapter(reset_reason)
             last_bt_reset_ts = time.monotonic()
-            ms["consecutive_fails"] = 0
+            ps["consecutive_failures"] = 0
             sock, conn_exc = _connect_once(mac, channel)
             if sock is None:
+                if _stop_event.is_set() or isinstance(conn_exc, InterruptedError):
+                    return "stopping", last_printed_at, None, last_bt_reset_ts
                 err_no = getattr(conn_exc, "errno", None)
                 reason = getattr(conn_exc, "strerror", None) or str(conn_exc) or conn_exc.__class__.__name__
 
@@ -829,9 +1147,9 @@ def process_job(
         now = time.monotonic()
         should_log = (
             force_log
-            or ms["last_offline_count"] is None
-            or pending_count != ms["last_offline_count"]
-            or (now - ms["last_offline_log_ts"]) >= OFFLINE_LOG_INTERVAL_S
+            or ps["last_offline_count"] is None
+            or pending_count != ps["last_offline_count"]
+            or (now - ps["last_offline_log_ts"]) >= OFFLINE_LOG_INTERVAL_S
         )
         if should_log:
             log(
@@ -842,9 +1160,9 @@ def process_job(
                 hint = check_bluez_pairing(mac)
                 if hint:
                     log(hint)
-            ms["last_offline_log_ts"] = now
-        ms["last_offline_count"] = pending_count
-        ms["next_retry_at"] = now + OFFLINE_RETRY_S
+            ps["last_offline_log_ts"] = now
+        ps["last_offline_count"] = pending_count
+        ps["next_retry_at"] = now + OFFLINE_RETRY_S
         write_status(
             state="waiting_for_printer",
             queued_count=pending_count,
@@ -857,8 +1175,8 @@ def process_job(
         return "offline", last_printed_at, phase_err, last_bt_reset_ts
 
     # Connected — NOW transition dashboard state to "printing" and clear fail counter.
-    ms["consecutive_fails"] = 0
-    ms["next_retry_at"] = 0.0
+    ps["consecutive_failures"] = 0
+    ps["next_retry_at"] = 0.0
     write_status(
         state="printing",
         queued_count=pending_count,
@@ -897,7 +1215,7 @@ def process_job(
                     f"Warning: post-send RFCOMM shutdown warning for {filename} "
                     f"(ch={channel}, bytes_sent={bytes_sent}/{file_size}): {exc}"
                 )
-            time.sleep(POST_SEND_FLUSH_S)
+            _sleep_interruptible(POST_SEND_FLUSH_S)
         elif not probe_zero_ack and send_exc is not None and bytes_sent > 0:
             err_no = getattr(send_exc, "errno", None)
             reason = getattr(send_exc, "strerror", None) or str(send_exc)
@@ -906,6 +1224,9 @@ def process_job(
                 f"{reason} for {filename}; removing job to prevent duplicate printing."
             )
     finally:
+        with _active_lock:
+            if _active_sock is sock:
+                _active_sock = None
         try:
             sock.close()
         except (OSError, TimeoutError) as exc:
@@ -932,8 +1253,8 @@ def process_job(
 
     if bytes_sent > 0:
         printed_at = utc_now_iso()
-        ms["last_offline_count"] = None
-        ms["last_offline_log_ts"] = 0.0
+        ps["last_offline_count"] = None
+        ps["last_offline_log_ts"] = 0.0
         if model in ("b1", "d110"):
             log(
                 f"Printed [{ptype}] {filename} ({bytes_sent} bytes) cleanly "
@@ -953,6 +1274,9 @@ def process_job(
         )
         return "printed", printed_at, None, last_bt_reset_ts
 
+    if _stop_event.is_set() or isinstance(send_exc, InterruptedError):
+        return "stopping", last_printed_at, None, last_bt_reset_ts
+
     err_no = getattr(send_exc, "errno", None)
     err_reason = getattr(send_exc, "strerror", None) or str(send_exc) or "send failed"
     if ble_fail_reason:
@@ -961,9 +1285,9 @@ def process_job(
     now = time.monotonic()
     should_log = (
         force_log
-        or ms["last_offline_count"] is None
-        or pending_count != ms["last_offline_count"]
-        or (now - ms["last_offline_log_ts"]) >= OFFLINE_LOG_INTERVAL_S
+        or ps["last_offline_count"] is None
+        or pending_count != ps["last_offline_count"]
+        or (now - ps["last_offline_log_ts"]) >= OFFLINE_LOG_INTERVAL_S
     )
     if should_log:
         log(
@@ -974,9 +1298,10 @@ def process_job(
             hint = check_bluez_pairing(mac)
             if hint:
                 log(hint)
-        ms["last_offline_log_ts"] = now
-    ms["last_offline_count"] = pending_count
-    ms["next_retry_at"] = now + OFFLINE_RETRY_S
+        ps["last_offline_log_ts"] = now
+    ps["consecutive_failures"] += 1
+    ps["last_offline_count"] = pending_count
+    ps["next_retry_at"] = now + OFFLINE_RETRY_S
     write_status(
         state="waiting_for_printer",
         queued_count=pending_count,
@@ -1011,14 +1336,16 @@ def main() -> int:
     desc = ", ".join(f"{k}={v}" for k, v in configured.items())
     log(
         f"Started multi-printer Bluetooth spooler ({desc}; "
-        f"timeout={CONNECT_TIMEOUT_S}s, chunk={CHUNK_SIZE}B, "
-        f"auto_reset_after={BT_RESET_AFTER_FAILS} fails, cooldown={BT_RESET_COOLDOWN_S}s)."
+        f"timeout={CONNECT_TIMEOUT_S}s, ble_worker_timeout={BLE_WORKER_TIMEOUT_S:.0f}s, "
+        f"chunk={CHUNK_SIZE}B, auto_reset_after={BT_RESET_AFTER_FAILS} fails, "
+        f"cooldown={BT_RESET_COOLDOWN_S}s, scheduling=round-robin)."
     )
 
     last_printed_at: str | None = None
     last_error: str | None = None
     last_bt_reset_ts: float | None = None
-    mac_state: dict[str, dict] = {}
+    last_serviced_key: str | None = None
+    printer_state: dict[str, dict] = {}
 
     try:
         write_status(
@@ -1034,11 +1361,11 @@ def main() -> int:
             if not pending:
                 last_error = None
                 _manual_retry_requested = False
-                for ms in mac_state.values():
-                    ms["consecutive_fails"] = 0
-                    ms["last_offline_count"] = None
-                    ms["last_offline_log_ts"] = 0.0
-                    ms["next_retry_at"] = 0.0
+                for ps in printer_state.values():
+                    ps["consecutive_failures"] = 0
+                    ps["last_offline_count"] = None
+                    ps["last_offline_log_ts"] = 0.0
+                    ps["next_retry_at"] = 0.0
                 write_status(
                     state="idle",
                     queued_count=0,
@@ -1049,49 +1376,76 @@ def main() -> int:
                 _wait_wakeable(IDLE_POLL_S)
                 continue
 
+            grouped = group_pending_jobs(pending, configured)
+            for pkey, ps in printer_state.items():
+                if pkey not in grouped:
+                    ps["consecutive_failures"] = 0
+                    ps["last_offline_count"] = None
+                    ps["last_offline_log_ts"] = 0.0
+                    ps["next_retry_at"] = 0.0
+
             force_log = _manual_retry_requested
             if force_log:
                 _manual_retry_requested = False
-                for ms in mac_state.values():
-                    ms["next_retry_at"] = 0.0
+                for ps in printer_state.values():
+                    ps["next_retry_at"] = 0.0
 
-            now = time.monotonic()
-            chosen: str | None = None
+            # Non-blocking round-robin pass: if one printer fails/times out, immediately
+            # continue to the next printer with waiting jobs on this very same pass.
+            rr_keys = build_round_robin_order(list(grouped.keys()), last_serviced_key)
+            progressed = False
             soonest_retry: float | None = None
-            for job_path in pending:
-                meta = read_job_metadata(job_path)
-                _, mac, _ = _resolve_job_target(meta, configured)
-                if not mac:
-                    chosen = job_path
+            for pkey in rr_keys:
+                if _stop_event.is_set():
                     break
-                retry_at = mac_state.get(mac, {}).get("next_retry_at", 0.0)
-                if now >= retry_at:
-                    chosen = job_path
-                    break
-                if soonest_retry is None or retry_at < soonest_retry:
-                    soonest_retry = retry_at
+                ps = printer_state.setdefault(pkey, _new_printer_state())
+                now = time.monotonic()
+                retry_at = ps["next_retry_at"]
+                if now < retry_at:
+                    if soonest_retry is None or retry_at < soonest_retry:
+                        soonest_retry = retry_at
+                    continue
 
-            if chosen is None:
-                wait_s = max(1.0, min(OFFLINE_RETRY_S, (soonest_retry or (now + IDLE_POLL_S)) - now))
+                job_path = grouped[pkey][0]
+                current_total = len(list_pending_jobs())
+                result, last_printed_at, last_error, last_bt_reset_ts = process_job(
+                    job_path,
+                    current_total,
+                    configured,
+                    printer_state,
+                    last_printed_at=last_printed_at,
+                    last_bt_reset_ts=last_bt_reset_ts,
+                    force_log=force_log,
+                )
+                last_serviced_key = pkey
+                progressed = True
+                if result == "stopping" or _stop_event.is_set():
+                    break
+                if result in ("offline", "retry"):
+                    # Printer is now backed off (next_retry_at = now + OFFLINE_RETRY_S);
+                    # immediately advance to other printers with waiting jobs.
+                    r_at = ps["next_retry_at"]
+                    if soonest_retry is None or r_at < soonest_retry:
+                        soonest_retry = r_at
+                    continue
+                if result in ("printed", "empty") and len(list_pending_jobs()) > 0:
+                    _wait_wakeable(BETWEEN_JOBS_S)
+
+            if not progressed and not _stop_event.is_set():
+                wait_s = max(0.5, min(OFFLINE_RETRY_S, (soonest_retry or (time.monotonic() + IDLE_POLL_S)) - time.monotonic()))
                 _wait_wakeable(wait_s)
-                continue
-
-            result, last_printed_at, last_error, last_bt_reset_ts = process_job(
-                chosen,
-                len(pending),
-                configured,
-                mac_state,
-                last_printed_at=last_printed_at,
-                last_bt_reset_ts=last_bt_reset_ts,
-                force_log=force_log,
-            )
-            if result in ("printed", "empty") and len(pending) > 1:
-                _wait_wakeable(BETWEEN_JOBS_S)
     finally:
+        with _active_lock:
+            proc = _active_proc
+        if proc is not None and proc.poll() is None:
+            _terminate_process(proc, grace_s=0.5)
+        _close_active_socket()
         remove_pidfile()
 
     return 0
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--ble-worker":
+        sys.exit(run_ble_worker(sys.argv[2]))
     sys.exit(main())

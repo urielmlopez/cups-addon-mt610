@@ -1,5 +1,36 @@
 # Changelog
 
+## [1.7.5] — 2026-12-29
+
+- Make spooler non-blocking across printers with **round-robin** scheduling
+  (`mt610-spooler.py`):
+  - Group waiting jobs in `/data/spool/` by target printer queue
+    (e.g., `iDPRT_Letter`, `NIIMBOT_B1`, `NIIMBOT_D110`) with independent
+    per-printer `next_retry_at` and `consecutive_failures` backoff state.
+  - Rotate across ready printers in round-robin order so when one printer
+    fails or times out, it backs off for 15s and waiting jobs for other
+    printers run **immediately** on the very same loop pass.
+  - Update `SIGTERM`/`SIGINT` handlers and interruptible subprocess/socket/sleep
+    helpers to terminate cleanly within 2 seconds instead of hitting Docker
+    `exit code 137`.
+- Isolate & fix the hung **NIIMBOT D110** BLE scan (`mt610-spooler.py`,
+  `niimbot_client.py`, `cups.sh`):
+  - Run `bleak` BLE scan + GATT print inside an isolated subprocess
+    (`mt610-spooler.py --ble-worker <job_json>`) with a hard `25s` kill
+    timeout so a BlueZ D-Bus stall never freezes the main spooler.
+  - Explicitly pass the **host** BlueZ `DBUS_SYSTEM_BUS_ADDRESS`
+    (`/run/dbus/system_bus_socket`) when launching `mt610-spooler.py` from
+    `cups.sh` and inside the BLE worker (avoiding the private Avahi/CUPS bus).
+  - Wrap `BleakScanner.discover()` with `asyncio.wait_for(..., timeout=10.0)`
+    and fall back from LE-filtered discovery (`SetDiscoveryFilter`) to
+    unfiltered discovery and direct `find_device_by_address` /
+    `find_device_by_filter` / `find_device_by_name` / passive
+    `bluetoothctl devices` lookups when `SetDiscoveryFilter` stalls or raises
+    `InProgress`.
+  - Log flushed BLE milestones (`scan_start`, `device_found`, `connected`,
+    `services_discovered`, `rows_sent`, `done`) for full visibility in Home
+    Assistant logs.
+
 ## [1.7.4] — 2026-12-29
 
 - Force `Label50x30` as the AirPrint default for **NIIMBOT B1**:

@@ -534,7 +534,12 @@ NIIMBOT_D110_MAC=$(jq -r '.niimbot_d110_mac // empty' /data/options.json 2>/dev/
 if { [ -n "$BT_MAC" ] || [ -n "$NIIMBOT_B1_MAC" ] || [ -n "$NIIMBOT_D110_MAC" ]; } && [ -x /usr/local/bin/mt610-spooler.py ]; then
     mkdir -p /data/spool
     echo "Starting multi-printer Bluetooth spooler worker..."
-    /usr/local/bin/mt610-spooler.py &
+    # Explicitly pass the host BlueZ D-Bus socket (NOT the private Avahi/CUPS D-Bus).
+    if [ -S /run/dbus/system_bus_socket ]; then
+        DBUS_SYSTEM_BUS_ADDRESS="unix:path=/run/dbus/system_bus_socket" /usr/local/bin/mt610-spooler.py &
+    else
+        /usr/local/bin/mt610-spooler.py &
+    fi
 fi
 
 # Start Home Assistant Ingress dashboard on port 8099
