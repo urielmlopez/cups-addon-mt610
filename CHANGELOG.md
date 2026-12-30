@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.7.2] — 2026-12-29
+
+- Fix blank label prints on **NIIMBOT B1** and **D110**:
+  - Update `niimbot_client.py` to use **7-byte** `START_PRINT` (`0x01`) and
+    **6-byte** `SET_DIMENSION` (`0x13`, `>HHH` with copies) on B1 firmware vs.
+    1-byte/4-byte + `SET_QUANTITY` on D110.
+  - Invert bitmap polarity via `ImageOps.invert(...).convert("1")` so black
+    pixels are `1`-bits, compute real 3-part row black-pixel popcounts in
+    `0x85` packets, emit `0x84` for blank rows, and drain printer RX ACKs.
+  - Update `niimbotbt` to composite transparency onto solid `#FFFFFF`, apply
+    saved queue `rotation`, threshold at `L < 180`, log `black_pixel_pct` and
+    dimensions, and save `/run/last_preview_<queue>.png`.
+- Fix **NIIMBOT D110** hanging mid-stream:
+  - Enforce strict `5.0s` RFCOMM read/write socket timeouts (`NIIMBOT_IO_TIMEOUT_S`)
+    immediately after `sock.connect()` and across every NIIMBOT command/ACK
+    so missing ACKs can never block the spooler thread.
+  - Cleanly separate D110 framing (`set_label_type`, `set_label_density` 1–3,
+    1-byte `start_print`, `allow_print_clear` `0x20`, `start_page_print`,
+    4-byte `set_dimension`, `set_quantity`, rows, `end_page_print`,
+    `end_print`) from B1 framing (7-byte `start_print`, 6-byte `set_dimension`,
+    density 1–5).
+  - Log exact NIIMBOT protocol step names (`start_print`, `set_dimension`,
+    `rows_sent`, `end_print`) and row progress on any timeout or error.
+- Add per-printer **Settings** modal and preview API in **AirPrint Hub**:
+  - Persist `display_name`, `paper_size`, `darkness` (`1–5` B1/MT610, `1–3`
+    D110), and `rotation` (`0`/`90`/`180`/`270`) in
+    `/config/printer_settings.json` (re-applied on startup in `cups.sh` and
+    read live by `mt610-spooler.py` before each NIIMBOT print).
+  - Add `GET/POST api/printers/<name>/settings` and
+    `GET api/printers/<name>/preview` endpoints.
+  - Add a **Settings** (gear icon) button on every printer card opening a
+    dark/light theme modal with live preview.
+
 ## [1.7.1] — 2026-12-29
 
 - Rebrand add-on to **AirPrint Hub** (keeping `slug: cups_mt610` intact for

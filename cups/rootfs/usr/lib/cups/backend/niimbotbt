@@ -32,7 +32,7 @@ if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
 try:
-    from niimbot_client import MODEL_SPECS, prepare_monochrome_image
+    from niimbot_client import MODEL_SPECS, compute_black_pixel_pct, prepare_monochrome_image
 except ImportError:
     MODEL_SPECS = {
         "b1": {
@@ -48,6 +48,7 @@ except ImportError:
             "printer_type": "niimbot_d110",
         },
     }
+    compute_black_pixel_pct = None
     prepare_monochrome_image = None
 
 CUPS_BACKEND_OK = 0
@@ -56,8 +57,10 @@ CUPS_BACKEND_FAILED = 1
 CHUNK_SIZE = 4096
 DEDUP_WINDOW_S = 60
 OPTIONS_PATH = "/data/options.json"
+SETTINGS_PATH = "/config/printer_settings.json"
 SPOOL_ROOT = "/data/spool"
 RECENT_JOBS_PATH = "/run/mt610-recent-jobs.json"
+PREVIEW_PREFIX = "/run/last_preview_"
 
 MAC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
 SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]")
@@ -167,8 +170,42 @@ def _drain_stream(src, dst_path: str) -> int:
     return total
 
 
-def _render_to_png_bytes(input_path: str, model: str) -> bytes:
-    """Render PDF / PostScript / image file to a 203 dpi 1-bit monochrome PNG."""
+def load_queue_rotation(queue_name: str) -> int:
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and isinstance(data.get(queue_name), dict):
+            rot = int(data[queue_name].get("rotation") or 0)
+            if rot in (0, 90, 180, 270):
+                return rot
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError):
+        pass
+    return 0
+
+
+def save_last_preview(queue_name: str, png_bytes: bytes) -> None:
+    safe_q = SAFE_NAME_RE.sub("", queue_name) or "printer"
+    target = f"{PREVIEW_PREFIX}{safe_q}.png"
+    tmp_path = f"{target}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(png_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        os.chmod(target, 0o644)
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def _render_to_png_bytes(input_path: str, model: str, rotation: int = 0) -> tuple[bytes, float, str]:
+    """Render PDF / PostScript / image file to a 203 dpi 1-bit monochrome PNG.
+
+    Returns (png_bytes, black_pixel_pct, dimensions_str).
+    """
     from PIL import Image
 
     with open(input_path, "rb") as fh:
@@ -226,10 +263,12 @@ def _render_to_png_bytes(input_path: str, model: str) -> bytes:
                 raise RuntimeError(f"PostScript rasterization failed: {gs_res.stderr.strip()}")
 
         with Image.open(raster_path) as img:
-            mono = prepare_monochrome_image(img, model)
+            mono = prepare_monochrome_image(img, model, rotation=rotation)
+            black_pct = compute_black_pixel_pct(mono) if compute_black_pixel_pct else 0.0
+            dims = f"{mono.width}x{mono.height}"
             buf = io.BytesIO()
             mono.save(buf, format="PNG")
-            return buf.getvalue()
+            return buf.getvalue(), black_pct, dims
 
 
 def main() -> int:
@@ -271,11 +310,14 @@ def main() -> int:
         spool_dir = os.path.join(SPOOL_ROOT, queue_name)
         os.makedirs(spool_dir, exist_ok=True)
 
+        rotation = load_queue_rotation(queue_name)
         try:
-            png_bytes = _render_to_png_bytes(input_path, model)
+            png_bytes, black_pct, dims = _render_to_png_bytes(input_path, model, rotation=rotation)
         except Exception as exc:
             log(f"WARNING: Failed to render job {raw_job_id} for {queue_name}: {exc}")
             return CUPS_BACKEND_OK
+
+        save_last_preview(queue_name, png_bytes)
 
         digest = hashlib.sha256(png_bytes).hexdigest()
         dup_reason = is_duplicate_job(spool_dir, digest, time.time())
@@ -283,7 +325,8 @@ def main() -> int:
             log("STATE: -connecting-to-device,-offline-report")
             log(
                 f"WARNING: Deduplicated retry for {queue_name} job {raw_job_id} "
-                f"(sha256={digest[:12]}, {len(png_bytes)} bytes; {dup_reason})."
+                f"(sha256={digest[:12]}, {len(png_bytes)} bytes, {dims}, "
+                f"black_pixel_pct={black_pct:.2f}%; {dup_reason})."
             )
             return CUPS_BACKEND_OK
 
@@ -299,6 +342,9 @@ def main() -> int:
             "title": sys.argv[3],
             "size_bytes": len(png_bytes),
             "sha256": digest,
+            "black_pixel_pct": black_pct,
+            "dimensions": dims,
+            "rotation": rotation,
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "printer_type": spec["printer_type"],
             "model": model,
@@ -329,7 +375,8 @@ def main() -> int:
 
         log("STATE: -connecting-to-device,-offline-report")
         log(
-            f"WARNING: Spooled {queue_name} job {raw_job_id} ({len(png_bytes)} bytes) to "
+            f"WARNING: Spooled {queue_name} job {raw_job_id} ({len(png_bytes)} bytes, "
+            f"{dims}, rot={rotation}, black_pixel_pct={black_pct:.2f}%) to "
             f"{queue_name}/{os.path.basename(png_path)} for Bluetooth delivery."
         )
         return CUPS_BACKEND_OK
