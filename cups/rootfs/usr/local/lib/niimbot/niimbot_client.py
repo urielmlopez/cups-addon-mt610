@@ -595,15 +595,20 @@ class NiimbotBLEClient:
     def _log(self, msg: str) -> None:
         if self._log_fn is not None:
             self._log_fn(msg)
+        else:
+            print(msg, flush=True)
 
     def rx_hex_summary(self) -> str:
         return ",".join(self.rx_hex_samples[:6]) if self.rx_hex_samples else "none"
 
     @staticmethod
-    def _ensure_host_dbus() -> None:
+    def _ensure_host_dbus() -> str:
         # bleak (dbus-fast) must talk to host BlueZ, NOT the private Avahi/CUPS D-Bus.
         if os.path.exists(HOST_DBUS_SOCKET):
-            os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+            addr = f"unix:path={HOST_DBUS_SOCKET}"
+            os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = addr
+            return addr
+        return os.environ.get("DBUS_SYSTEM_BUS_ADDRESS", "<default>")
 
     def _clear_bluez_cache(self) -> bool:
         """Clear any stale BR/EDR BlueZ cache entry before LE-only scanning."""
@@ -615,7 +620,7 @@ class NiimbotBLEClient:
                 ["bluetoothctl", "remove", self.mac],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=3,
                 env=env,
                 check=False,
             )
@@ -626,6 +631,74 @@ class NiimbotBLEClient:
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             pass
         return False
+
+    def _match_candidates(self, candidates: list[tuple]) -> tuple | None:
+        prefix = f"{self.model.upper()}-"
+        model_token = self.model.upper()
+        service_uuid_l = NIIMBOT_BLE_SERVICE_UUID.lower()
+
+        # Priority: exact MAC -> name prefix -> name contains model -> service UUID.
+        for dev, name, _uuids in candidates:
+            if str(getattr(dev, "address", "")).upper() == self.mac:
+                return dev, name, "exact_mac"
+        for dev, name, _uuids in candidates:
+            if name.upper().startswith(prefix):
+                return dev, name, "name_prefix"
+        for dev, name, _uuids in candidates:
+            if model_token in name.upper():
+                return dev, name, "model_name"
+        for dev, name, uuids in candidates:
+            if service_uuid_l in uuids:
+                return dev, name, "service_uuid"
+        return None
+
+    def _parse_discovered(self, raw_result) -> list[tuple]:
+        candidates: list[tuple] = []
+        if isinstance(raw_result, dict):
+            for dev, adv in raw_result.values():
+                adv_uuids = [str(u).lower() for u in (getattr(adv, "service_uuids", None) or [])]
+                adv_name = str(getattr(adv, "local_name", None) or getattr(dev, "name", None) or "")
+                candidates.append((dev, adv_name, adv_uuids))
+        elif raw_result:
+            for dev in raw_result:
+                candidates.append((dev, str(getattr(dev, "name", None) or ""), []))
+        return candidates
+
+    def _lookup_bluetoothctl_devices(self) -> tuple[str, str] | None:
+        """Read already-discovered BlueZ objects without calling StartDiscovery."""
+        env = os.environ.copy()
+        if os.path.exists(HOST_DBUS_SOCKET):
+            env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+        try:
+            res = subprocess.run(
+                ["bluetoothctl", "devices"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                env=env,
+                check=False,
+            )
+            output = res.stdout or ""
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return None
+
+        prefix = f"{self.model.upper()}-"
+        model_token = self.model.upper()
+        name_prefix_hit: tuple[str, str] | None = None
+        model_hit: tuple[str, str] | None = None
+        for line in output.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 2 or parts[0] != "Device":
+                continue
+            addr = parts[1].strip().upper()
+            name = parts[2].strip() if len(parts) >= 3 else ""
+            if addr == self.mac:
+                return addr, name
+            if name_prefix_hit is None and name.upper().startswith(prefix):
+                name_prefix_hit = (addr, name)
+            elif model_hit is None and model_token in name.upper():
+                model_hit = (addr, name)
+        return name_prefix_hit or model_hit
 
     def _on_notify(self, _sender, data: bytearray) -> None:
         raw = bytes(data)
@@ -643,66 +716,152 @@ class NiimbotBLEClient:
     async def _find_device(self, scan_timeout: float = 8.0):
         from bleak import BleakScanner
 
+        dbus_addr = self._ensure_host_dbus()
+        self._log(
+            f"NIIMBOT [{self.model}] BLE milestone=scan_start mac={self.mac} dbus={dbus_addr}"
+        )
+
         cleared = self._clear_bluez_cache()
         if cleared:
             await asyncio.sleep(0.5)
 
-        self._log(
-            f"NIIMBOT [{self.model}] BLE LE-only scan (timeout={scan_timeout:.1f}s) "
-            f"for {self.mac} or {self.model.upper()}-*..."
-        )
-
         prefix = f"{self.model.upper()}-"
         model_token = self.model.upper()
-        service_uuid_l = NIIMBOT_BLE_SERVICE_UUID.lower()
         le_bluez = {"filters": {"Transport": "le"}}
+        last_candidates: list[tuple] = []
 
-        candidates: list[tuple] = []
+        # Tier 1: LE-filtered discovery wrapped in wait_for to guard against
+        # BlueZ SetDiscoveryFilter deadlocks when HA OS is already scanning hci0.
         try:
-            discovered = await BleakScanner.discover(
-                timeout=scan_timeout, return_adv=True, bluez=le_bluez
-            )
-            for dev, adv in discovered.values():
-                adv_uuids = [str(u).lower() for u in (getattr(adv, "service_uuids", None) or [])]
-                adv_name = str(getattr(adv, "local_name", None) or getattr(dev, "name", None) or "")
-                candidates.append((dev, adv_name, adv_uuids))
-        except TypeError:
             try:
-                discovered_list = await BleakScanner.discover(
-                    timeout=scan_timeout, bluez=le_bluez
+                raw = await asyncio.wait_for(
+                    BleakScanner.discover(
+                        timeout=min(scan_timeout, 8.0), return_adv=True, bluez=le_bluez
+                    ),
+                    timeout=10.0,
                 )
             except TypeError:
-                discovered_list = await BleakScanner.discover(timeout=scan_timeout)
-            for dev in discovered_list:
-                candidates.append((dev, str(getattr(dev, "name", None) or ""), []))
-
-        # Priority: exact MAC -> name prefix -> name contains model -> service UUID.
-        for dev, name, _uuids in candidates:
-            if str(getattr(dev, "address", "")).upper() == self.mac:
-                self._log(f"NIIMBOT [{self.model}] BLE matched discovered MAC: name={name!r} addr={dev.address}")
-                return dev
-        for dev, name, _uuids in candidates:
-            if name.upper().startswith(prefix):
-                self._log(f"NIIMBOT [{self.model}] BLE matched name prefix: name={name!r} addr={dev.address}")
-                return dev
-        for dev, name, _uuids in candidates:
-            if model_token in name.upper():
-                self._log(f"NIIMBOT [{self.model}] BLE matched model name: name={name!r} addr={dev.address}")
-                return dev
-        for dev, name, uuids in candidates:
-            if service_uuid_l in uuids:
+                raw = await asyncio.wait_for(
+                    BleakScanner.discover(timeout=min(scan_timeout, 8.0), bluez=le_bluez),
+                    timeout=10.0,
+                )
+            last_candidates = self._parse_discovered(raw)
+            hit = self._match_candidates(last_candidates)
+            if hit is not None:
+                dev, name, reason = hit
                 self._log(
-                    f"NIIMBOT [{self.model}] BLE matched service UUID {service_uuid_l}: "
-                    f"name={name!r} addr={dev.address}"
+                    f"NIIMBOT [{self.model}] BLE milestone=device_found "
+                    f"name={name!r} addr={dev.address} via=le_filter ({reason})"
                 )
                 return dev
+        except asyncio.TimeoutError:
+            self._log(
+                f"NIIMBOT [{self.model}] BLE LE-filter scan timed out at 10.0s "
+                "(SetDiscoveryFilter stall?); falling back to unfiltered scan."
+            )
+        except Exception as exc:
+            self._log(
+                f"NIIMBOT [{self.model}] BLE LE-filter scan failed ({exc}); "
+                "falling back to unfiltered scan."
+            )
+
+        # Tier 2: Unfiltered discover (avoids BlueZ SetDiscoveryFilter).
+        try:
+            try:
+                raw = await asyncio.wait_for(
+                    BleakScanner.discover(timeout=6.0, return_adv=True),
+                    timeout=8.0,
+                )
+            except TypeError:
+                raw = await asyncio.wait_for(BleakScanner.discover(timeout=6.0), timeout=8.0)
+            candidates = self._parse_discovered(raw)
+            if candidates:
+                last_candidates = candidates
+            hit = self._match_candidates(candidates)
+            if hit is not None:
+                dev, name, reason = hit
+                self._log(
+                    f"NIIMBOT [{self.model}] BLE milestone=device_found "
+                    f"name={name!r} addr={dev.address} via=unfiltered_scan ({reason})"
+                )
+                return dev
+        except asyncio.TimeoutError:
+            self._log(
+                f"NIIMBOT [{self.model}] BLE unfiltered scan timed out at 8.0s; "
+                "falling back to direct BlueZ lookup."
+            )
+        except Exception as exc:
+            self._log(
+                f"NIIMBOT [{self.model}] BLE unfiltered scan failed ({exc}); "
+                "falling back to direct BlueZ lookup."
+            )
+
+        # Tier 3: Direct BlueZ object lookups (address / filter / name / passive bluetoothctl).
+        if hasattr(BleakScanner, "find_device_by_address"):
+            try:
+                dev = await asyncio.wait_for(
+                    BleakScanner.find_device_by_address(self.mac, timeout=4.0),
+                    timeout=6.0,
+                )
+                if dev is not None:
+                    self._log(
+                        f"NIIMBOT [{self.model}] BLE milestone=device_found "
+                        f"name={getattr(dev, 'name', None)!r} addr={dev.address} via=find_by_address"
+                    )
+                    return dev
+            except Exception as exc:
+                self._log(f"NIIMBOT [{self.model}] BLE find_device_by_address failed ({exc}).")
+
+        if hasattr(BleakScanner, "find_device_by_filter"):
+            try:
+                def _dev_filter(d, adv=None) -> bool:
+                    addr = str(getattr(d, "address", "")).upper()
+                    nm = str(getattr(adv, "local_name", None) or getattr(d, "name", None) or "").upper()
+                    return addr == self.mac or nm.startswith(prefix) or model_token in nm
+
+                dev = await asyncio.wait_for(
+                    BleakScanner.find_device_by_filter(_dev_filter, timeout=4.0),
+                    timeout=6.0,
+                )
+                if dev is not None:
+                    self._log(
+                        f"NIIMBOT [{self.model}] BLE milestone=device_found "
+                        f"name={getattr(dev, 'name', None)!r} addr={dev.address} via=find_by_filter"
+                    )
+                    return dev
+            except Exception as exc:
+                self._log(f"NIIMBOT [{self.model}] BLE find_device_by_filter failed ({exc}).")
+
+        if hasattr(BleakScanner, "find_device_by_name"):
+            try:
+                dev = await asyncio.wait_for(
+                    BleakScanner.find_device_by_name(prefix, timeout=4.0),
+                    timeout=6.0,
+                )
+                if dev is not None:
+                    self._log(
+                        f"NIIMBOT [{self.model}] BLE milestone=device_found "
+                        f"name={getattr(dev, 'name', None)!r} addr={dev.address} via=find_by_name"
+                    )
+                    return dev
+            except Exception as exc:
+                self._log(f"NIIMBOT [{self.model}] BLE find_device_by_name failed ({exc}).")
+
+        cached_hit = self._lookup_bluetoothctl_devices()
+        if cached_hit is not None:
+            addr, name = cached_hit
+            self._log(
+                f"NIIMBOT [{self.model}] BLE milestone=device_found "
+                f"name={name!r} addr={addr} via=bluetoothctl_devices"
+            )
+            return addr
 
         preview = ", ".join(
             f"{(name or '<unnamed>')!r}@{getattr(dev, 'address', '?')}"
-            for dev, name, _uuids in candidates[:8]
+            for dev, name, _uuids in last_candidates[:8]
         )
         self._log(
-            f"NIIMBOT [{self.model}] BLE scan found {len(candidates)} LE device(s)"
+            f"NIIMBOT [{self.model}] BLE scan found {len(last_candidates)} device(s)"
             + (f": {preview}" if preview else ".")
         )
         raise ConnectionError(
@@ -855,22 +1014,26 @@ class NiimbotBLEClient:
         self._rx_event = asyncio.Event()
 
         device = await self._find_device()
-        self.connected_address = str(getattr(device, "address", self.mac))
+        self.connected_address = str(device if isinstance(device, str) else getattr(device, "address", self.mac))
 
         async with BleakClient(device, timeout=12.0) as client:
             if on_connected is not None:
                 on_connected()
-            target_char, char_props = await self._resolve_gatt_char(client)
-            prefer_no_response = ("write-without-response" in char_props) or (not char_props)
-
             mtu = getattr(client, "mtu_size", None)
             if isinstance(mtu, int) and mtu >= 23:
                 chunk_size = max(20, min(mtu - 3, 180))
             else:
                 chunk_size = 20
             self._log(
-                f"NIIMBOT [{self.model}] BLE connected to {self.connected_address} "
-                f"(mtu={mtu}, chunk={chunk_size}B, char={target_char}, props={char_props})"
+                f"NIIMBOT [{self.model}] BLE milestone=connected "
+                f"addr={self.connected_address} mtu={mtu} chunk={chunk_size}B"
+            )
+
+            target_char, char_props = await self._resolve_gatt_char(client)
+            prefer_no_response = ("write-without-response" in char_props) or (not char_props)
+            self._log(
+                f"NIIMBOT [{self.model}] BLE milestone=services_discovered "
+                f"char={target_char} props={char_props}"
             )
 
             notify_started = False
@@ -981,6 +1144,10 @@ class NiimbotBLEClient:
                     self.rows_sent = idx + 1
                     if (idx + 1) % 8 == 0:
                         await asyncio.sleep(0.008)
+                self._log(
+                    f"NIIMBOT [{self.model}] BLE milestone=rows_sent "
+                    f"rows={self.rows_sent}/{self.rows_total} bytes_sent={self.bytes_sent}"
+                )
 
                 await self._transceive(
                     client, target_char, NiimbotPacket(CMD_END_PAGE_PRINT, b"\x01"),
@@ -1009,8 +1176,8 @@ class NiimbotBLEClient:
                 )
                 self.last_step = "complete"
                 self._log(
-                    f"NIIMBOT [{self.model}] BLE rx summary "
-                    f"(acks={self.acks_received}): {self.rx_hex_summary()}"
+                    f"NIIMBOT [{self.model}] BLE milestone=done "
+                    f"bytes_sent={self.bytes_sent} acks={self.acks_received} rx={self.rx_hex_summary()}"
                 )
                 return self.bytes_sent
             finally:
