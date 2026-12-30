@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Home Assistant Ingress dashboard server for MT610 Print Server.
+"""Home Assistant Ingress dashboard server for AirPrint Hub.
 
 Listens on 0.0.0.0:8099 and serves a Matter Hub-inspired single-file web UI
 plus JSON API endpoints under relative paths for Home Assistant Ingress.
@@ -32,7 +32,8 @@ TESTPRINT_CANDIDATES = (
 
 START_MONO = time.monotonic()
 
-SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.(bin|json)$")
+SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.(bin|png|json)$")
+SAFE_DIR_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 SAFE_PRINTER_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 MAC_HEX_RE = re.compile(r"^[0-9A-Fa-f]{12}$")
 
@@ -74,6 +75,8 @@ def read_options() -> dict:
 def read_spooler_status() -> dict:
     opts = read_options()
     bt_mac = format_mac(str(opts.get("bluetooth_mac") or ""))
+    b1_mac = format_mac(str(opts.get("niimbot_b1_mac") or ""))
+    d110_mac = format_mac(str(opts.get("niimbot_d110_mac") or ""))
     default = {
         "state": "idle",
         "queued_count": 0,
@@ -81,8 +84,10 @@ def read_spooler_status() -> dict:
         "last_printed_at": None,
         "last_error": None,
         "updated_at": None,
-        "configured": bool(bt_mac),
+        "configured": bool(bt_mac or b1_mac or d110_mac),
         "bluetooth_mac": bt_mac,
+        "niimbot_b1_mac": b1_mac,
+        "niimbot_d110_mac": d110_mac,
     }
     try:
         with open(SPOOLER_STATUS_PATH, "r", encoding="utf-8") as fh:
@@ -94,53 +99,86 @@ def read_spooler_status() -> dict:
     return default
 
 
+def _printer_label(printer_type: str | None, queue: str | None) -> str:
+    if printer_type == "niimbot_b1":
+        return "NIIMBOT B1"
+    if printer_type == "niimbot_d110":
+        return "NIIMBOT D110"
+    if queue and queue != "iDPRT_MT610":
+        return queue
+    return "iDPRT MT610"
+
+
 def list_spool_jobs() -> list[dict]:
     if not os.path.isdir(SPOOL_DIR):
         return []
+
+    found: list[tuple[str, str, str | None]] = []
     try:
-        bin_names = sorted(
-            name for name in os.listdir(SPOOL_DIR)
-            if name.endswith(".bin") and os.path.isfile(os.path.join(SPOOL_DIR, name))
-        )
+        for name in os.listdir(SPOOL_DIR):
+            full = os.path.join(SPOOL_DIR, name)
+            if os.path.isfile(full) and name.endswith(".bin"):
+                found.append((name, full, None))
+            elif os.path.isdir(full) and SAFE_DIR_RE.match(name):
+                try:
+                    for sub_name in os.listdir(full):
+                        sub_full = os.path.join(full, sub_name)
+                        if os.path.isfile(sub_full) and sub_name.endswith(".png"):
+                            found.append((sub_name, sub_full, name))
+                except OSError:
+                    continue
     except OSError:
         return []
 
-    jobs: list[dict] = []
-    for name in bin_names:
-        bin_path = os.path.join(SPOOL_DIR, name)
-        stem, _ = os.path.splitext(name)
-        meta_path = os.path.join(SPOOL_DIR, f"{stem}.json")
+    found.sort(key=lambda item: item[0])
 
-        entry: dict | None = None
+    jobs: list[dict] = []
+    for base_name, payload_path, subdir in found:
+        rel_name = f"{subdir}/{base_name}" if subdir else base_name
+        stem, _ = os.path.splitext(payload_path)
+        meta_path = f"{stem}.json"
+
+        entry: dict = {}
         try:
             with open(meta_path, "r", encoding="utf-8") as fh:
                 parsed = json.load(fh)
             if isinstance(parsed, dict):
                 entry = parsed
         except (FileNotFoundError, OSError, json.JSONDecodeError):
-            entry = None
+            entry = {}
 
         try:
-            st = os.stat(bin_path)
+            st = os.stat(payload_path)
             fallback_size = st.st_size
             fallback_created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime))
         except OSError:
             fallback_size = 0
             fallback_created = None
 
-        job_id_match = re.search(r"_job([^.]+)\.bin$", name)
-        fallback_job_id = job_id_match.group(1) if job_id_match else stem
+        job_id_match = re.search(r"_job([^.]+)\.(bin|png)$", base_name)
+        fallback_job_id = job_id_match.group(1) if job_id_match else os.path.splitext(base_name)[0]
 
-        if entry is None:
-            entry = {}
+        if "printer_type" in entry:
+            ptype = str(entry["printer_type"])
+        elif subdir and "d110" in subdir.lower():
+            ptype = "niimbot_d110"
+        elif subdir:
+            ptype = "niimbot_b1"
+        else:
+            ptype = "mt610"
+
+        queue = str(entry.get("queue") or subdir or "iDPRT_MT610")
 
         jobs.append({
-            "filename": name,
+            "filename": rel_name,
             "job_id": str(entry.get("job_id") or fallback_job_id),
             "user": str(entry.get("user") or "airprint"),
-            "title": str(entry.get("title") or name),
+            "title": str(entry.get("title") or base_name),
             "size_bytes": int(entry.get("size_bytes") if entry.get("size_bytes") is not None else fallback_size),
             "created_at": entry.get("created_at") or fallback_created,
+            "printer_type": ptype,
+            "printer_label": _printer_label(ptype, queue),
+            "queue": queue,
         })
     return jobs
 
@@ -178,12 +216,26 @@ def get_printers() -> list[dict]:
             name = m.group(1).rstrip(":")
             uri = m.group(2)
             bt_mac = None
-            if uri.lower().startswith("mt610bt://"):
+            printer_model = "USB / Network"
+            low_uri = uri.lower()
+            if low_uri.startswith("mt610bt://"):
                 bt_mac = format_mac(urlparse(uri).netloc)
+                printer_model = "iDPRT MT610"
+            elif low_uri.startswith("niimbotbt://"):
+                parsed_uri = urlparse(uri)
+                model_key = (parsed_uri.netloc or "").lower()
+                bt_mac = format_mac((parsed_uri.path or "").strip("/"))
+                if model_key == "b1":
+                    printer_model = "NIIMBOT B1"
+                elif model_key == "d110":
+                    printer_model = "NIIMBOT D110"
+                else:
+                    printer_model = f"NIIMBOT {model_key.upper()}"
             printers[name] = {
                 "name": name,
                 "uri": uri,
                 "bluetooth_mac": bt_mac,
+                "printer_model": printer_model,
                 "state": "unknown",
                 "status_text": "",
                 "accepting": True,
@@ -275,20 +327,34 @@ def build_status() -> dict:
 
 
 def cancel_spool_job(raw_filename: str) -> tuple[bool, str, int]:
-    filename = unquote(raw_filename).strip()
-    if "/" in filename or "\\" in filename or ".." in filename or not SAFE_FILENAME_RE.match(filename):
+    rel = unquote(raw_filename).strip().lstrip("/")
+    if "\\" in rel or ".." in rel:
         return False, "Invalid spool filename", HTTPStatus.BAD_REQUEST
 
-    stem, _ = os.path.splitext(filename)
-    bin_path = os.path.join(SPOOL_DIR, f"{stem}.bin")
-    json_path = os.path.join(SPOOL_DIR, f"{stem}.json")
+    parts = rel.split("/")
+    if len(parts) == 1:
+        subdir, base = None, parts[0]
+    elif len(parts) == 2 and SAFE_DIR_RE.match(parts[0]):
+        subdir, base = parts[0], parts[1]
+    else:
+        return False, "Invalid spool filename", HTTPStatus.BAD_REQUEST
+
+    if not SAFE_FILENAME_RE.match(base):
+        return False, "Invalid spool filename", HTTPStatus.BAD_REQUEST
+
+    stem, ext = os.path.splitext(base)
+    target_dir = os.path.join(SPOOL_DIR, subdir) if subdir else SPOOL_DIR
+    payload_ext = ".png" if ext == ".png" or subdir else ".bin"
+    payload_path = os.path.join(target_dir, f"{stem}{payload_ext}")
+    json_path = os.path.join(target_dir, f"{stem}.json")
 
     real_spool = os.path.realpath(SPOOL_DIR)
-    if os.path.dirname(os.path.realpath(bin_path)) != real_spool:
+    real_target = os.path.realpath(payload_path)
+    if not real_target.startswith(real_spool + os.sep):
         return False, "Invalid spool path", HTTPStatus.BAD_REQUEST
 
     removed_any = False
-    for path in (bin_path, json_path):
+    for path in (payload_path, json_path):
         try:
             os.unlink(path)
             removed_any = True
@@ -299,7 +365,7 @@ def cancel_spool_job(raw_filename: str) -> tuple[bool, str, int]:
 
     if not removed_any:
         return False, "Spool job not found", HTTPStatus.NOT_FOUND
-    return True, f"Cancelled {stem}.bin", HTTPStatus.OK
+    return True, f"Cancelled {rel}", HTTPStatus.OK
 
 
 def clear_spool_jobs() -> tuple[bool, int, str]:
@@ -308,13 +374,20 @@ def clear_spool_jobs() -> tuple[bool, int, str]:
     cleared = 0
     try:
         for name in os.listdir(SPOOL_DIR):
-            if not (name.endswith(".bin") or name.endswith(".json")):
-                continue
-            path = os.path.join(SPOOL_DIR, name)
-            if os.path.isfile(path):
-                os.unlink(path)
+            full = os.path.join(SPOOL_DIR, name)
+            if os.path.isfile(full) and (name.endswith(".bin") or name.endswith(".json")):
+                os.unlink(full)
                 if name.endswith(".bin"):
                     cleared += 1
+            elif os.path.isdir(full) and SAFE_DIR_RE.match(name):
+                for sub_name in os.listdir(full):
+                    sub_full = os.path.join(full, sub_name)
+                    if os.path.isfile(sub_full) and (
+                        sub_name.endswith(".png") or sub_name.endswith(".json") or sub_name.endswith(".bin")
+                    ):
+                        os.unlink(sub_full)
+                        if sub_name.endswith((".png", ".bin")):
+                            cleared += 1
     except OSError as exc:
         return False, cleared, f"Failed to clear spool: {exc}"
     return True, cleared, f"Cleared {cleared} queued job(s)"
@@ -452,7 +525,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>MT610 Print Server</title>
+<title>AirPrint Hub</title>
 <style>
   :root {
     --bg: #f4f6f9;
@@ -841,7 +914,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
   .nav-grid {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 12px;
   }
   .nav-tile {
@@ -921,8 +994,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
         </svg>
       </div>
       <div>
-        <h1>MT610 Print Server</h1>
-        <div class="brand-sub" id="brandSub">CUPS + AirPrint · Decoupled Bluetooth Spooler</div>
+        <h1>AirPrint Hub</h1>
+        <div class="brand-sub" id="brandSub">Wireless AirPrint &amp; Bluetooth Print Server</div>
       </div>
     </div>
     <div class="topbar-right">
@@ -963,7 +1036,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="metric-sub" id="mAvahiSub">mDNS discovery</div>
     </div>
     <div class="metric">
-      <div class="metric-top"><span>CUPS Server</span></div>
+      <div class="metric-top"><span>Print Engine</span></div>
       <div class="metric-val" id="mCups">—</div>
       <div class="metric-sub" id="mCupsSub">Uptime —</div>
     </div>
@@ -976,7 +1049,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="actions">
         <button class="btn btn-primary" id="topTestPrintBtn" disabled>Test Print</button>
         <button class="btn btn-danger" id="topClearSpoolBtn" disabled>Clear Spool</button>
-        <a class="btn" id="openCupsBtn" target="_blank" rel="noopener noreferrer">Open Raw CUPS :631</a>
       </div>
     </div>
     <div id="printerContainer" class="printer-grid"></div>
@@ -1012,21 +1084,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
       </span>
       <span class="nav-tile-label">Spool Queue</span>
-      <span class="nav-tile-desc">Waiting MT610 jobs</span>
+      <span class="nav-tile-desc">Waiting Bluetooth jobs</span>
     </a>
     <a class="nav-tile" href="#printers">
       <span class="nav-tile-icon">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
       </span>
       <span class="nav-tile-label">Printers</span>
-      <span class="nav-tile-desc">Manage CUPS queues</span>
-    </a>
-    <a class="nav-tile" id="navCupsAdmin" target="_blank" rel="noopener noreferrer">
-      <span class="nav-tile-icon">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"></path></svg>
-      </span>
-      <span class="nav-tile-label">Raw CUPS Admin</span>
-      <span class="nav-tile-desc">Port 631 web console</span>
+      <span class="nav-tile-desc">Manage printer queues</span>
     </a>
     <a class="nav-tile" href="https://github.com/urielmlopez/cups-addon-mt610" target="_blank" rel="noopener noreferrer">
       <span class="nav-tile-icon">
@@ -1042,10 +1107,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 <script>
 (() => {
-  const host = window.location.hostname || "homeassistant.local";
-  document.getElementById("openCupsBtn").href = `http://${host}:631/`;
-  document.getElementById("navCupsAdmin").href = `http://${host}:631/admin`;
-
   // Theme handling
   const rootEl = document.documentElement;
   const savedTheme = localStorage.getItem("mt610-theme");
@@ -1131,7 +1192,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     const pillText = document.getElementById("globalPillText");
     if (!cupsOn) {
       pill.className = "pill offline";
-      pillText.textContent = "CUPS Offline";
+      pillText.textContent = "Offline";
     } else if (spooler.state === "printing") {
       pill.className = "pill printing";
       pillText.textContent = "Printing";
@@ -1192,7 +1253,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
     const pContainer = document.getElementById("printerContainer");
     if (!printers.length) {
-      pContainer.innerHTML = `<div class="empty" style="grid-column:1/-1;"><strong>No CUPS printers configured yet</strong>Open Raw CUPS :631 to add your iDPRT MT610 Bluetooth or USB queue.</div>`;
+      pContainer.innerHTML = `<div class="empty" style="grid-column:1/-1;"><strong>No printers configured yet</strong>Add your Bluetooth printer MAC address in the app Configuration tab and restart AirPrint Hub.</div>`;
       return;
     }
 
@@ -1213,6 +1274,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
             </div>
           </div>
           <div class="meta-row">
+            ${p.printer_model ? `<span class="chip">Model: <strong>${esc(p.printer_model)}</strong></span>` : ""}
             <span class="chip">Paper: <strong>${esc(p.default_media || "Letter")}</strong></span>
             ${p.bluetooth_mac ? `<span class="chip">BT MAC: <strong>${esc(p.bluetooth_mac)}</strong></span>` : ""}
             <span class="chip">Queue: <strong>${p.accepting ? "Accepting" : "Rejecting"}</strong></span>
@@ -1238,7 +1300,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     sContainer.innerHTML = `<div class="spool-list">${jobs.map(j => `
       <div class="spool-item">
         <div class="spool-info">
-          <div class="spool-title">${esc(j.title)}</div>
+          <div class="spool-title">${esc(j.title)} <span class="badge shared" style="margin-left:6px;vertical-align:middle;">${esc(j.printer_label || j.queue || "iDPRT MT610")}</span></div>
           <div class="spool-meta">
             <span>Job #${esc(j.job_id)}</span>
             <span>User: ${esc(j.user)}</span>
@@ -1436,7 +1498,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": ok, "cleared": cleared, "message": msg}, status)
             return
 
-        m_cancel = re.match(r"^/api/spool/([^/]+)/cancel$", path)
+        m_cancel = re.match(r"^/api/spool/(.+)/cancel$", path)
         if m_cancel:
             ok, msg, status = cancel_spool_job(m_cancel.group(1))
             self._send_json({"ok": ok, "message": msg} if ok else {"error": msg}, status)

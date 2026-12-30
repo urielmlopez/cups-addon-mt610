@@ -1,18 +1,19 @@
-# Home Assistant App: CUPS Print Server (MT610)
+# Home Assistant App: AirPrint Hub
 
 ## About
 
-**CUPS Print Server (MT610)** turns your Home Assistant server into a dedicated, zero-maintenance wireless **AirPrint** and **Bluetooth** print server for the **iDPRT MT610** portable thermal printer (and standard USB CUPS printers).
+**AirPrint Hub** turns your Home Assistant server into a dedicated, zero-maintenance wireless **AirPrint** and **Bluetooth** print server for thermal and label printers—supporting the **iDPRT MT610**, **NIIMBOT B1**, and **NIIMBOT D110**.
 
-Built on Debian Bookworm with built-in QEMU user-mode emulation for the vendor's `x86_64` `raster-mt610` filter, it runs cleanly on Raspberry Pi 4 (`aarch64`) and `amd64` Home Assistant OS hosts with no host kernel changes required.
+Everything is managed automatically from Home Assistant's **Configuration** tab and the built-in **AirPrint Hub** sidebar dashboard—no manual setup required.
 
 ## Features
 
-- 🖨️ **Wireless AirPrint (iOS & macOS)** — Advertises your MT610 over mDNS/Bonjour (`Avahi`) so iPhones, iPads, and Macs print natively with no extra apps.
-- 🔋 **Decoupled Bluetooth Spooler** — Print anytime even when the MT610 is powered off; AirPrint completes immediately, the Bluetooth radio stays idle when empty, and waiting jobs print **exactly once** as soon as you turn the printer on.
-- 📊 **Modern Ingress Dashboard** — Built-in Home Assistant sidebar UI (`MT610 Print Server`) with dark/light mode, live status pills, waiting spool queue, one-click job cancellation, test printing, and queue controls.
-- 🔌 **USB & Bluetooth Support** — Supports both wireless RFCOMM Bluetooth (`mt610bt://`) and direct USB-C printing with the pre-installed `iDPRT MT610` PPD.
-- 📄 **US Imperial & Metric Paper Sizes** — Standard PWG-mapped **US Letter (8.5 × 11 in)** (default), **US Legal (8.5 × 14 in)**, **A4**, **A5**, and square thermal paper sizes so iOS AirPrint displays clean US names instead of millimeters.
+- 🖨️ **Wireless AirPrint (iOS & macOS)** — Advertises your printers over mDNS/Bonjour (`Avahi`) so iPhones, iPads, and Macs print natively with no extra apps.
+- 🔋 **Decoupled Bluetooth Spooler** — Print anytime even when your printer is powered off; AirPrint completes immediately, the Bluetooth radio stays idle when empty, and waiting jobs print **exactly once** as soon as you turn the printer on.
+- 📊 **Modern Ingress Dashboard** — Built-in **AirPrint Hub** sidebar UI with dark/light mode, live status pills, waiting spool queue, one-click job cancellation, **Retry Now**, **Reset BT**, test printing, and queue controls.
+- 🏷️ **Multi-Printer Support** — Supports **iDPRT MT610** (Letter/Legal thermal sheets), **NIIMBOT B1** (20–50 mm / 384 px labels), and **NIIMBOT D110** (12 mm / 96 px labels).
+- 📄 **US Imperial & Label Sizes** — Standard PWG-mapped **US Letter (8.5 × 11 in)** (default), **US Legal (8.5 × 14 in)**, **A4**, **A5**, plus NIIMBOT label sizes (`50×30 mm`, `40×30 mm`, `50×50 mm`, `12×40 mm`, `12×30 mm`, `15×30 mm`, and more).
+- 🛠️ **Self-Healing Bluetooth** — Automatically power-cycles a wedged Raspberry Pi Bluetooth adapter (`EALREADY` or repeated offline failures, 120-second cooldown) so printing stays hands-off.
 
 ## Installation
 
@@ -20,41 +21,44 @@ Built on Debian Bookworm with built-in QEMU user-mode emulation for the vendor's
    ```text
    https://github.com/urielmlopez/cups-addon-mt610
    ```
-2. Find **CUPS Print Server (MT610)** in the store and click **Install**.
-3. Open the **Configuration** tab and set `bluetooth_mac` to your MT610's Bluetooth MAC address (e.g. `AA:BB:CC:DD:EE:FF`).
+2. Find **AirPrint Hub** in the store and click **Install**.
+3. Open the **Configuration** tab and enter the Bluetooth MAC address for each printer you want to use (leave unused printers blank).
 4. Go back to the **Info** tab and click **Start**.
-5. Enable **Show in sidebar** to pin the **MT610 Print Server** dashboard directly to your Home Assistant sidebar.
+5. Enable **Show in sidebar** to pin **AirPrint Hub** to your Home Assistant sidebar (or click **Open Web UI**).
 
 ## Configuration
 
 ### Available Options
 
 ```yaml
+bluetooth_mac: "AA:BB:CC:DD:EE:FF"
+niimbot_b1_mac: ""
+niimbot_d110_mac: ""
 admin_username: "admin"
 admin_password: "admin"
-bluetooth_mac: "AA:BB:CC:DD:EE:FF"
 printer_driver_deb: ""
 ```
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `admin_username` | `"admin"` | Username for the raw CUPS `:631` administration pages. |
-| `admin_password` | `"admin"` | Password for the raw CUPS `:631` administration pages. Set a strong password before exposing to your LAN, or leave empty to disable admin auth. |
-| `bluetooth_mac` | `""` | Bluetooth MAC address of your iDPRT MT610 (e.g. `AA:BB:CC:DD:EE:FF`). Enables `mt610bt://` queue discovery and starts the decoupled Bluetooth spooler worker. |
-| `printer_driver_deb` | `""` | Optional filename of a custom `.deb` printer driver placed in `/config` for additional printers. |
+| `bluetooth_mac` | `""` | Bluetooth MAC address for your **iDPRT MT610** (e.g. `AA:BB:CC:DD:EE:FF`). |
+| `niimbot_b1_mac` | `""` | Optional Bluetooth MAC address for your **NIIMBOT B1** label printer (`50x30mm`, `40x30mm`, `50x50mm`, `50x80mm`, `40x20mm`, `30x20mm`). |
+| `niimbot_d110_mac` | `""` | Optional Bluetooth MAC address for your **NIIMBOT D110** label printer (`12x40mm`, `12x30mm`, `15x30mm`, `12x22mm`, `40x12mm`, `30x12mm`). |
+| `admin_username` | `"admin"` | Reserved local system username for print engine administration. |
+| `admin_password` | `"admin"` | Reserved local system password for print engine administration. |
+| `printer_driver_deb` | `""` | Optional filename of a custom `.deb` printer driver placed in `/config`. |
 
 ## Getting Started
 
-1. Open **MT610 Print Server** from the Home Assistant sidebar (or click **Open Web UI** to access raw CUPS on port `631`).
-2. Verify your Bluetooth queue (e.g. `iDPRT_Letter` using `mt610bt://AABBCCDDEEFF` and the pre-installed **iDPRT MT610** PPD) shows **Idle** and **AirPrint**.
-   - *First-time queue setup:* Click **Open Raw CUPS :631** → **Administration** → **Add Printer**, select **iDPRT MT610 Bluetooth (`AA:BB:CC:DD:EE:FF`)**, enable **Share This Printer**, and pick the **iDPRT MT610** driver.
-3. Click **Print Test Page** from the dashboard—or open any document/photo on your iPhone or Mac, tap **Print**, select your MT610 printer, and choose **Letter** (or **Legal** / **A4**).
-4. If the MT610 is powered off, the job appears under **Spool Queue** and prints automatically the next time you power the printer on.
+1. Enter your printer MAC address(es) in **Configuration** and start **AirPrint Hub**—queues are automatically provisioned, enabled, and shared over AirPrint.
+2. Open **AirPrint Hub** from the Home Assistant sidebar (or click **Open Web UI**) to confirm your printers show **Idle** and **AirPrint**.
+3. Click **Print Test Page** from the dashboard—or open any document/photo on your iPhone, iPad, or Mac, tap **Print**, and select your printer.
+4. If the printer is powered off, the job appears under **Spool Queue** and prints automatically the next time you power it on. Use **Cancel**, **Clear All**, **Retry Now**, or **Reset BT** anytime from the dashboard.
 
 ## Data Storage
 
-- **`/config` (`app_config`)** — Persists CUPS configuration (`cupsd.conf`, `printers.conf`), SSL certificates, and queue PPDs (`/config/ppd/`) across restarts and updates.
-- **`/data/spool`** — Stores waiting rasterized Bluetooth print jobs (`.bin`) and their dashboard metadata sidecars (`.json`) until delivered to the MT610 or cancelled from the Ingress UI.
+- **`/config` (`app_config`)** — Persists print engine configuration, certificates, and queue definitions across restarts and updates.
+- **`/data/spool`** — Stores waiting Bluetooth print jobs (`.bin` for MT610, `.png` for NIIMBOT) and their metadata sidecars (`.json`) until delivered or cancelled.
 
 ## Documentation & Support
 

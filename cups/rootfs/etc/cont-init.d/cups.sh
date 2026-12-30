@@ -103,7 +103,7 @@ Port 631
 Listen /run/cups/cups.sock
 
 LogLevel info
-WebInterface Yes
+WebInterface No
 DefaultAuthType Basic
 DefaultEncryption IfRequested
 SystemGroup lpadmin
@@ -426,25 +426,39 @@ for _ in $(seq 1 25); do
     sleep 0.2
 done
 
-# Refresh any cached iDPRT MT610 PPDs in /config/ppd/ so existing queues pick
-# up the updated US Imperial paper size labels and US Legal size on upgrade.
-MT610_PPD_SRC="/usr/share/cups/model/iDPRT_MT610.ppd"
-if [ -f "$MT610_PPD_SRC" ] && [ -d "$CONFIG_DIR/ppd" ]; then
+# Refresh any cached iDPRT MT610 / NIIMBOT PPDs in /config/ppd/ so existing
+# queues pick up updated paper size labels and filter definitions on upgrade.
+refresh_cached_ppd() {
+    local src="$1"
+    local pattern="$2"
+    local label="$3"
+    [ -f "$src" ] && [ -d "$CONFIG_DIR/ppd" ] || return 0
     for cached_ppd in "$CONFIG_DIR/ppd/"*.ppd; do
         [ -f "$cached_ppd" ] || continue
-        if grep -qE 'iDPRT MT610|PCFileName:.*"iDPRT_MT610\.ppd"' "$cached_ppd"; then
-            if ! cmp -s "$MT610_PPD_SRC" "$cached_ppd"; then
-                cp "$MT610_PPD_SRC" "$cached_ppd"
+        if grep -qE "$pattern" "$cached_ppd"; then
+            if ! cmp -s "$src" "$cached_ppd"; then
+                cp "$src" "$cached_ppd"
                 chown root:lp "$cached_ppd"
                 chmod 644 "$cached_ppd"
-                echo "Refreshed cached iDPRT MT610 PPD: $cached_ppd"
+                echo "Refreshed cached ${label} PPD: $cached_ppd"
             fi
         fi
     done
-fi
+}
 
-# One-shot startup recovery: once cupsd is running, ensure any existing
-# mt610bt:// queues are unpaused, accepting jobs, and shared for AirPrint.
+refresh_cached_ppd "/usr/share/cups/model/iDPRT_MT610.ppd" 'iDPRT MT610|PCFileName:.*"iDPRT_MT610\.ppd"' "iDPRT MT610"
+refresh_cached_ppd "/usr/share/cups/model/NIIMBOT_B1.ppd" 'NIIMBOT B1|PCFileName:.*"NIIMBOT_B1\.ppd"' "NIIMBOT B1"
+refresh_cached_ppd "/usr/share/cups/model/NIIMBOT_D110.ppd" 'NIIMBOT D110|PCFileName:.*"NIIMBOT_D110\.ppd"' "NIIMBOT D110"
+
+# Read configured Bluetooth printer MACs
+BT_MAC=$(jq -r '.bluetooth_mac // empty' /data/options.json 2>/dev/null || true)
+NIIMBOT_B1_MAC=$(jq -r '.niimbot_b1_mac // empty' /data/options.json 2>/dev/null || true)
+NIIMBOT_D110_MAC=$(jq -r '.niimbot_d110_mac // empty' /data/options.json 2>/dev/null || true)
+
+# One-shot startup recovery & auto-provisioning: once cupsd is running,
+# create/update configured NIIMBOT queues and ensure all Bluetooth queues
+# (mt610bt:// and niimbotbt://) are enabled, accepting jobs, shared, and set
+# to printer-error-policy=abort-job.
 (
     for _ in $(seq 1 30); do
         if lpstat -r 2>/dev/null | grep -q "scheduler is running"; then
@@ -453,6 +467,33 @@ fi
         sleep 1
     done
     if lpstat -r 2>/dev/null | grep -q "scheduler is running"; then
+        provision_niimbot_queue() {
+            local qname="$1"
+            local model="$2"
+            local raw_mac="$3"
+            local ppd="$4"
+            local desc="$5"
+            [ -n "$raw_mac" ] && [ -f "$ppd" ] || return 0
+            local hex
+            hex=$(printf '%s' "$raw_mac" | tr -d ':-' | tr '[:lower:]' '[:upper:]')
+            if ! printf '%s' "$hex" | grep -Eq '^[0-9A-F]{12}$'; then
+                echo "Warning: invalid MAC '${raw_mac}' for ${qname}; skipping auto-provision."
+                return 0
+            fi
+            echo "Auto-provisioning ${qname} queue (niimbotbt://${model}/${hex})..."
+            lpadmin -p "$qname" -E \
+                -v "niimbotbt://${model}/${hex}" \
+                -P "$ppd" \
+                -D "$desc" \
+                -o printer-is-shared=true \
+                -o printer-error-policy=abort-job || true
+            cupsaccept "$qname" || true
+            cupsenable "$qname" || true
+        }
+
+        provision_niimbot_queue "NIIMBOT_B1" "b1" "$NIIMBOT_B1_MAC" "/usr/share/cups/model/NIIMBOT_B1.ppd" "NIIMBOT B1 Label Printer"
+        provision_niimbot_queue "NIIMBOT_D110" "d110" "$NIIMBOT_D110_MAC" "/usr/share/cups/model/NIIMBOT_D110.ppd" "NIIMBOT D110 Label Printer"
+
         while IFS= read -r queue; do
             [ -n "$queue" ] || continue
             echo "Enabling, sharing, and setting abort-job policy on Bluetooth queue '${queue}'..."
@@ -460,16 +501,15 @@ fi
             cupsenable "$queue" || true
             lpadmin -p "$queue" -o printer-is-shared=true || true
             lpadmin -p "$queue" -o printer-error-policy=abort-job || true
-        done < <(lpstat -v 2>/dev/null | awk '/mt610bt:\/\// { sub(/:$/, "", $3); print $3 }')
+        done < <(lpstat -v 2>/dev/null | awk '/(mt610bt|niimbotbt):\/\// { sub(/:$/, "", $3); print $3 }')
     fi
 ) &
 
-# Ensure Bluetooth spool directory exists and start background spooler worker
-# whenever bluetooth_mac is configured.
-BT_MAC=$(jq -r '.bluetooth_mac // empty' /data/options.json 2>/dev/null || true)
-if [ -n "$BT_MAC" ] && [ -x /usr/local/bin/mt610-spooler.py ]; then
+# Ensure spool directory exists and start multi-printer Bluetooth spooler worker
+# whenever any Bluetooth printer MAC is configured.
+if { [ -n "$BT_MAC" ] || [ -n "$NIIMBOT_B1_MAC" ] || [ -n "$NIIMBOT_D110_MAC" ]; } && [ -x /usr/local/bin/mt610-spooler.py ]; then
     mkdir -p /data/spool
-    echo "Starting Bluetooth spooler worker for ${BT_MAC}..."
+    echo "Starting multi-printer Bluetooth spooler worker..."
     /usr/local/bin/mt610-spooler.py &
 fi
 
