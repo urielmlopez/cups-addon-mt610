@@ -15,6 +15,7 @@ import asyncio
 import os
 import socket
 import struct
+import subprocess
 import time
 
 MODEL_SPECS: dict[str, dict] = {
@@ -584,6 +585,7 @@ class NiimbotBLEClient:
         self.bytes_sent = 0
         self.acks_received = 0
         self.rx_hex_samples: list[str] = []
+        self._rx_log_count = 0
         self.rows_sent = 0
         self.rows_total = 0
         self.last_step = "init"
@@ -603,41 +605,74 @@ class NiimbotBLEClient:
         if os.path.exists(HOST_DBUS_SOCKET):
             os.environ["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
 
+    def _clear_bluez_cache(self) -> bool:
+        """Clear any stale BR/EDR BlueZ cache entry before LE-only scanning."""
+        env = os.environ.copy()
+        if os.path.exists(HOST_DBUS_SOCKET):
+            env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={HOST_DBUS_SOCKET}"
+        try:
+            res = subprocess.run(
+                ["bluetoothctl", "remove", self.mac],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=env,
+                check=False,
+            )
+            combined = f"{res.stdout or ''}\n{res.stderr or ''}".lower()
+            if res.returncode == 0 and "not available" not in combined:
+                self._log(f"NIIMBOT [{self.model}] Cleared BlueZ cache for {self.mac}")
+                return True
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            pass
+        return False
+
     def _on_notify(self, _sender, data: bytearray) -> None:
         raw = bytes(data)
         if not raw:
             return
         self._recv_buf = (self._recv_buf + raw)[-4096:]
-        if len(self.rx_hex_samples) < 12:
+        if len(self.rx_hex_samples) < 16:
             self.rx_hex_samples.append(raw[:64].hex())
+        if self._rx_log_count < 24:
+            self._rx_log_count += 1
+            self._log(f"NIIMBOT [{self.model}] BLE RX ({len(raw)}B): {raw[:64].hex()}")
         if self._rx_event is not None:
             self._rx_event.set()
 
     async def _find_device(self, scan_timeout: float = 8.0):
         from bleak import BleakScanner
 
-        self._log(f"NIIMBOT [{self.model}] BLE scanning for {self.mac} or {self.model.upper()}-*...")
-        device = await BleakScanner.find_device_by_address(self.mac, timeout=5.0)
-        if device is not None:
-            self._log(
-                f"NIIMBOT [{self.model}] BLE matched address: "
-                f"name={getattr(device, 'name', None)!r} addr={device.address}"
-            )
-            return device
+        cleared = self._clear_bluez_cache()
+        if cleared:
+            await asyncio.sleep(0.5)
+
+        self._log(
+            f"NIIMBOT [{self.model}] BLE LE-only scan (timeout={scan_timeout:.1f}s) "
+            f"for {self.mac} or {self.model.upper()}-*..."
+        )
 
         prefix = f"{self.model.upper()}-"
         model_token = self.model.upper()
         service_uuid_l = NIIMBOT_BLE_SERVICE_UUID.lower()
+        le_bluez = {"filters": {"Transport": "le"}}
 
         candidates: list[tuple] = []
         try:
-            discovered = await BleakScanner.discover(timeout=scan_timeout, return_adv=True)
+            discovered = await BleakScanner.discover(
+                timeout=scan_timeout, return_adv=True, bluez=le_bluez
+            )
             for dev, adv in discovered.values():
                 adv_uuids = [str(u).lower() for u in (getattr(adv, "service_uuids", None) or [])]
                 adv_name = str(getattr(adv, "local_name", None) or getattr(dev, "name", None) or "")
                 candidates.append((dev, adv_name, adv_uuids))
         except TypeError:
-            discovered_list = await BleakScanner.discover(timeout=scan_timeout)
+            try:
+                discovered_list = await BleakScanner.discover(
+                    timeout=scan_timeout, bluez=le_bluez
+                )
+            except TypeError:
+                discovered_list = await BleakScanner.discover(timeout=scan_timeout)
             for dev in discovered_list:
                 candidates.append((dev, str(getattr(dev, "name", None) or ""), []))
 
@@ -662,28 +697,99 @@ class NiimbotBLEClient:
                 )
                 return dev
 
+        preview = ", ".join(
+            f"{(name or '<unnamed>')!r}@{getattr(dev, 'address', '?')}"
+            for dev, name, _uuids in candidates[:8]
+        )
+        self._log(
+            f"NIIMBOT [{self.model}] BLE scan found {len(candidates)} LE device(s)"
+            + (f": {preview}" if preview else ".")
+        )
         raise ConnectionError(
             f"BLE device not found for {self.model.upper()} (mac={self.mac}, prefix={prefix}, "
             f"service={NIIMBOT_BLE_SERVICE_UUID})"
         )
 
-    async def _write_bytes(self, client, data: bytes, chunk_size: int) -> None:
+    async def _resolve_gatt_char(self, client) -> tuple[str, list[str]]:
+        services = getattr(client, "services", None)
+        if services is None and hasattr(client, "get_services"):
+            services = await client.get_services()
+
+        target_svc = NIIMBOT_BLE_SERVICE_UUID.lower()
+        target_char = NIIMBOT_BLE_CHAR_UUID.lower()
+        found_elsewhere: tuple[str, list[str]] | None = None
+        all_services = list(services) if services is not None else []
+
+        for svc in all_services:
+            svc_uuid = str(getattr(svc, "uuid", "")).lower()
+            for ch in getattr(svc, "characteristics", None) or []:
+                ch_uuid = str(getattr(ch, "uuid", "")).lower()
+                props = [str(p).lower() for p in (getattr(ch, "properties", None) or [])]
+                if ch_uuid == target_char:
+                    if svc_uuid == target_svc:
+                        return str(getattr(ch, "uuid", NIIMBOT_BLE_CHAR_UUID)), props
+                    found_elsewhere = (str(getattr(ch, "uuid", NIIMBOT_BLE_CHAR_UUID)), props)
+
+        # Log all discovered GATT services/characteristics when expected pair is missing.
+        self._log(
+            f"NIIMBOT [{self.model}] Expected BLE char {NIIMBOT_BLE_CHAR_UUID} under service "
+            f"{NIIMBOT_BLE_SERVICE_UUID} not found; discovered {len(all_services)} service(s):"
+        )
+        for svc in all_services:
+            svc_uuid = str(getattr(svc, "uuid", ""))
+            chars = list(getattr(svc, "characteristics", None) or [])
+            if not chars:
+                self._log(f"  GATT service {svc_uuid} (no characteristics)")
+                continue
+            for ch in chars:
+                ch_uuid = str(getattr(ch, "uuid", ""))
+                props = list(getattr(ch, "properties", None) or [])
+                self._log(f"  GATT service {svc_uuid} char {ch_uuid} props={props}")
+
+        if found_elsewhere is not None:
+            self._log(
+                f"NIIMBOT [{self.model}] Using characteristic {found_elsewhere[0]} "
+                "found under alternate service."
+            )
+            return found_elsewhere
+
+        raise RuntimeError(
+            f"Expected NIIMBOT BLE characteristic {NIIMBOT_BLE_CHAR_UUID} "
+            f"under service {NIIMBOT_BLE_SERVICE_UUID} not found"
+        )
+
+    async def _write_bytes(
+        self,
+        client,
+        char_uuid: str,
+        data: bytes,
+        chunk_size: int,
+        prefer_no_response: bool = True,
+    ) -> None:
         view = memoryview(data)
         offset = 0
         while offset < len(data):
             chunk = bytes(view[offset:offset + chunk_size])
-            try:
-                await client.write_gatt_char(NIIMBOT_BLE_CHAR_UUID, chunk, response=False)
-            except Exception:
-                await client.write_gatt_char(NIIMBOT_BLE_CHAR_UUID, chunk, response=True)
+            if prefer_no_response:
+                try:
+                    await client.write_gatt_char(char_uuid, chunk, response=False)
+                except Exception:
+                    await client.write_gatt_char(char_uuid, chunk, response=True)
+            else:
+                try:
+                    await client.write_gatt_char(char_uuid, chunk, response=True)
+                except Exception:
+                    await client.write_gatt_char(char_uuid, chunk, response=False)
             offset += len(chunk)
             self.bytes_sent += len(chunk)
 
     async def _transceive(
         self,
         client,
+        char_uuid: str,
         pkt: NiimbotPacket,
         chunk_size: int,
+        prefer_no_response: bool = True,
         response_offset: int = 1,
         timeout: float = 2.0,
         step: str | None = None,
@@ -694,7 +800,9 @@ class NiimbotBLEClient:
         expected_type = (pkt.pkt_type + response_offset) & 0xFF
         if self._rx_event is not None:
             self._rx_event.clear()
-        await self._write_bytes(client, pkt.to_bytes(), chunk_size)
+        await self._write_bytes(
+            client, char_uuid, pkt.to_bytes(), chunk_size, prefer_no_response=prefer_no_response
+        )
 
         deadline = time.monotonic() + max(0.1, min(self.io_timeout, float(timeout)))
         while time.monotonic() < deadline:
@@ -721,7 +829,9 @@ class NiimbotBLEClient:
             )
         return None
 
-    async def _print_image_async(self, img, density: int | None = None, quantity: int = 1) -> int:
+    async def _print_image_async(
+        self, img, density: int | None = None, quantity: int = 1, on_connected=None
+    ) -> int:
         from bleak import BleakClient
 
         max_width = int(self.spec["max_width"])
@@ -739,12 +849,20 @@ class NiimbotBLEClient:
         self.rows_sent = 0
         self.rows_total = len(packets)
         self._recv_buf = b""
+        self.rx_hex_samples = []
+        self._rx_log_count = 0
+        self.acks_received = 0
         self._rx_event = asyncio.Event()
 
         device = await self._find_device()
         self.connected_address = str(getattr(device, "address", self.mac))
 
         async with BleakClient(device, timeout=12.0) as client:
+            if on_connected is not None:
+                on_connected()
+            target_char, char_props = await self._resolve_gatt_char(client)
+            prefer_no_response = ("write-without-response" in char_props) or (not char_props)
+
             mtu = getattr(client, "mtu_size", None)
             if isinstance(mtu, int) and mtu >= 23:
                 chunk_size = max(20, min(mtu - 3, 180))
@@ -752,12 +870,12 @@ class NiimbotBLEClient:
                 chunk_size = 20
             self._log(
                 f"NIIMBOT [{self.model}] BLE connected to {self.connected_address} "
-                f"(mtu={mtu}, chunk={chunk_size}B, char={NIIMBOT_BLE_CHAR_UUID})"
+                f"(mtu={mtu}, chunk={chunk_size}B, char={target_char}, props={char_props})"
             )
 
             notify_started = False
             try:
-                await client.start_notify(NIIMBOT_BLE_CHAR_UUID, self._on_notify)
+                await client.start_notify(target_char, self._on_notify)
                 notify_started = True
             except Exception as exc:
                 self._log(f"NIIMBOT [{self.model}] BLE start_notify warning: {exc}")
@@ -767,8 +885,10 @@ class NiimbotBLEClient:
                 self.bytes_sent = 0
                 hb = await self._transceive(
                     client,
+                    target_char,
                     NiimbotPacket(CMD_HEARTBEAT, b"\x01"),
                     chunk_size,
+                    prefer_no_response=prefer_no_response,
                     timeout=1.5,
                     step="ble_heartbeat",
                 )
@@ -785,69 +905,95 @@ class NiimbotBLEClient:
                 self.bytes_sent = 0
                 if self.protocol == "b1":
                     await self._write_bytes(
-                        client, NiimbotPacket(CMD_SET_LABEL_DENSITY, bytes((use_density,))).to_bytes(), chunk_size
+                        client,
+                        target_char,
+                        NiimbotPacket(CMD_SET_LABEL_DENSITY, bytes((use_density,))).to_bytes(),
+                        chunk_size,
+                        prefer_no_response=prefer_no_response,
                     )
                     await self._write_bytes(
-                        client, NiimbotPacket(CMD_SET_LABEL_TYPE, bytes((label_type & 0xFF,))).to_bytes(), chunk_size
+                        client,
+                        target_char,
+                        NiimbotPacket(CMD_SET_LABEL_TYPE, bytes((label_type & 0xFF,))).to_bytes(),
+                        chunk_size,
+                        prefer_no_response=prefer_no_response,
                     )
                     start_payload = struct.pack(">H4BB", 1, 0, 0, 0, 0, 0)
                     await self._transceive(
-                        client, NiimbotPacket(CMD_START_PRINT, start_payload), chunk_size, step="start_print"
+                        client, target_char, NiimbotPacket(CMD_START_PRINT, start_payload),
+                        chunk_size, prefer_no_response=prefer_no_response, step="start_print"
                     )
                     await self._transceive(
-                        client, NiimbotPacket(CMD_START_PAGE_PRINT, b"\x01"), chunk_size, step="start_page_print"
+                        client, target_char, NiimbotPacket(CMD_START_PAGE_PRINT, b"\x01"),
+                        chunk_size, prefer_no_response=prefer_no_response, step="start_page_print"
                     )
                     dim_payload = struct.pack(">HHH", mono.height, mono.width, max(1, quantity))
                     await self._transceive(
-                        client, NiimbotPacket(CMD_SET_DIMENSION, dim_payload), chunk_size, step="set_dimension"
+                        client, target_char, NiimbotPacket(CMD_SET_DIMENSION, dim_payload),
+                        chunk_size, prefer_no_response=prefer_no_response, step="set_dimension"
                     )
                 else:
                     await self._transceive(
                         client,
+                        target_char,
                         NiimbotPacket(CMD_SET_LABEL_TYPE, bytes((label_type & 0xFF,))),
                         chunk_size,
+                        prefer_no_response=prefer_no_response,
                         step="set_label_type",
                     )
                     await self._transceive(
                         client,
+                        target_char,
                         NiimbotPacket(CMD_SET_LABEL_DENSITY, bytes((use_density,))),
                         chunk_size,
+                        prefer_no_response=prefer_no_response,
                         step="set_label_density",
                     )
                     await self._transceive(
-                        client, NiimbotPacket(CMD_START_PRINT, b"\x01"), chunk_size, step="start_print"
+                        client, target_char, NiimbotPacket(CMD_START_PRINT, b"\x01"),
+                        chunk_size, prefer_no_response=prefer_no_response, step="start_print"
                     )
                     await self._transceive(
-                        client, NiimbotPacket(CMD_ALLOW_PRINT_CLEAR, b"\x01"), chunk_size, step="allow_print_clear"
+                        client, target_char, NiimbotPacket(CMD_ALLOW_PRINT_CLEAR, b"\x01"),
+                        chunk_size, prefer_no_response=prefer_no_response, step="allow_print_clear"
                     )
                     await self._transceive(
-                        client, NiimbotPacket(CMD_START_PAGE_PRINT, b"\x01"), chunk_size, step="start_page_print"
+                        client, target_char, NiimbotPacket(CMD_START_PAGE_PRINT, b"\x01"),
+                        chunk_size, prefer_no_response=prefer_no_response, step="start_page_print"
                     )
                     dim_payload = struct.pack(">HH", mono.height, mono.width)
                     await self._transceive(
-                        client, NiimbotPacket(CMD_SET_DIMENSION, dim_payload), chunk_size, step="set_dimension"
+                        client, target_char, NiimbotPacket(CMD_SET_DIMENSION, dim_payload),
+                        chunk_size, prefer_no_response=prefer_no_response, step="set_dimension"
                     )
                     qty_payload = struct.pack(">H", max(1, quantity))
                     await self._transceive(
-                        client, NiimbotPacket(CMD_SET_QUANTITY, qty_payload), chunk_size, step="set_quantity"
+                        client, target_char, NiimbotPacket(CMD_SET_QUANTITY, qty_payload),
+                        chunk_size, prefer_no_response=prefer_no_response, step="set_quantity"
                     )
 
                 self.last_step = "rows_sent"
                 for idx, pkt in enumerate(packets):
-                    await self._write_bytes(client, pkt.to_bytes(), chunk_size)
+                    await self._write_bytes(
+                        client, target_char, pkt.to_bytes(), chunk_size,
+                        prefer_no_response=prefer_no_response,
+                    )
                     self.rows_sent = idx + 1
                     if (idx + 1) % 8 == 0:
                         await asyncio.sleep(0.008)
 
                 await self._transceive(
-                    client, NiimbotPacket(CMD_END_PAGE_PRINT, b"\x01"), chunk_size, step="end_page_print"
+                    client, target_char, NiimbotPacket(CMD_END_PAGE_PRINT, b"\x01"),
+                    chunk_size, prefer_no_response=prefer_no_response, step="end_page_print"
                 )
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
                     resp = await self._transceive(
                         client,
+                        target_char,
                         NiimbotPacket(CMD_GET_PRINT_STATUS, b"\x01"),
                         chunk_size,
+                        prefer_no_response=prefer_no_response,
                         response_offset=0x10,
                         timeout=1.5,
                         step="get_print_status",
@@ -858,22 +1004,24 @@ class NiimbotBLEClient:
                         break
                     await asyncio.sleep(0.25)
                 await self._transceive(
-                    client, NiimbotPacket(CMD_END_PRINT, b"\x01"), chunk_size, timeout=2.0, step="end_print"
+                    client, target_char, NiimbotPacket(CMD_END_PRINT, b"\x01"),
+                    chunk_size, prefer_no_response=prefer_no_response, timeout=2.0, step="end_print"
                 )
                 self.last_step = "complete"
-                if self.rx_hex_samples:
-                    self._log(
-                        f"NIIMBOT [{self.model}] BLE rx summary "
-                        f"(acks={self.acks_received}): {self.rx_hex_summary()}"
-                    )
+                self._log(
+                    f"NIIMBOT [{self.model}] BLE rx summary "
+                    f"(acks={self.acks_received}): {self.rx_hex_summary()}"
+                )
                 return self.bytes_sent
             finally:
                 if notify_started:
                     try:
-                        await client.stop_notify(NIIMBOT_BLE_CHAR_UUID)
+                        await client.stop_notify(target_char)
                     except Exception:
                         pass
 
-    def print_image(self, img, density: int | None = None, quantity: int = 1) -> int:
+    def print_image(self, img, density: int | None = None, quantity: int = 1, on_connected=None) -> int:
         self._ensure_host_dbus()
-        return asyncio.run(self._print_image_async(img, density=density, quantity=quantity))
+        return asyncio.run(
+            self._print_image_async(img, density=density, quantity=quantity, on_connected=on_connected)
+        )

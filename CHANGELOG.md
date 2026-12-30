@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.7.4] — 2026-12-29
+
+- Force `Label50x30` as the AirPrint default for **NIIMBOT B1**:
+  - Verified `NIIMBOT_B1.ppd` lists `Label50x30` first across `*PageSize`,
+    `*PageRegion`, `*ImageableArea`, and `*PaperDimension` with all four
+    `*Default*` directives set to `Label50x30`.
+  - Pass both `-o PageSize=<size>` and `-o media-default=<size>` to `lpadmin`
+    during queue auto-provisioning and persisted settings re-application in
+    `cups.sh`, and in `POST api/printers/<name>/settings` in
+    `cups-dashboard.py`.
+  - Prefer `media-default` when reading queue default media in
+    `cups-dashboard.py`.
+- Fix **NIIMBOT D110** dual-mode `[org.bluez.Error.BREDR.ProfileUnavailable]`
+  error in BLE GATT fallback:
+  - Use **BLE GATT first** for `niimbot_d110` in `mt610-spooler.py`, skipping
+    Classic RFCOMM probing/connection unless BLE fails.
+  - Clear any stale BR/EDR BlueZ cache entry with `bluetoothctl remove <mac>`
+    (ignoring errors if not cached) before scanning in `NiimbotBLEClient`.
+  - Scan strictly with LE-only BlueZ discovery filter
+    (`BleakScanner.discover(timeout=8.0, bluez={"filters": {"Transport": "le"}})`)
+    so BlueZ registers the printer as BLE rather than BR/EDR.
+  - Connect via `BleakClient(discovered_device, timeout=12.0)`, log all
+    discovered GATT services/characteristics and properties if
+    `bef8d6c9-9c21-4c9e-b632-bd58c1009f9f` under
+    `e7810a71-73ae-499d-8c15-faa9aef0c3f2` is missing, stream packets in
+    20-byte (or `mtu_size - 3`) chunks with notifications enabled, and log raw
+    hex ACKs received.
+- Fix hardcoded `"Waiting for MT610"` status labels:
+  - Emit `active_printer` and `active_mac` in `/run/mt610-spooler-status.json`
+    from `mt610-spooler.py`.
+  - Render the actual printer queue name and MAC (e.g.,
+    `Waiting for NIIMBOT_D110 (06:15:EA:F7:A8:C1): ...`) in the
+    **AirPrint Hub** spool banner and status subtext.
+
 ## [1.7.3] — 2026-12-29
 
 - Fix **NIIMBOT B1** label canvas overflow (`384x401` → exact `384x240` for `Label50x30`):

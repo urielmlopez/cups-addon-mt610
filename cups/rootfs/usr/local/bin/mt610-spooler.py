@@ -207,11 +207,20 @@ def write_status(
     last_printed_at: str | None = None,
     last_error: str | None = None,
     printers_status: dict | None = None,
+    active_printer: str | None = None,
+    active_mac: str | None = None,
 ) -> None:
+    if active_printer is None and isinstance(current_job, dict):
+        active_printer = current_job.get("queue")
+    if active_mac is None and isinstance(current_job, dict):
+        active_mac = current_job.get("mac")
+
     payload = {
         "state": state,
         "queued_count": queued_count,
         "current_job": current_job,
+        "active_printer": active_printer,
+        "active_mac": active_mac,
         "last_printed_at": last_printed_at,
         "last_error": last_error,
         "updated_at": utc_now_iso(),
@@ -542,7 +551,7 @@ def stream_niimbot_png(
 
 
 def stream_niimbot_ble(
-    mac: str, path: str, model: str, queue: str | None = None
+    mac: str, path: str, model: str, queue: str | None = None, on_connected=None
 ) -> tuple[int, Exception | None, str]:
     """Stream a rendered monochrome PNG label to a NIIMBOT printer over BLE GATT (bleak).
 
@@ -567,7 +576,7 @@ def stream_niimbot_ble(
                 f"Sending NIIMBOT {model.upper()} label via BLE GATT ({img.width}x{img.height}, "
                 f"density={density}, protocol={client.protocol})..."
             )
-            client.print_image(img, density=density)
+            client.print_image(img, density=density, on_connected=on_connected)
     except Exception as exc:
         log(
             f"Warning: NIIMBOT {model.upper()} BLE error at step={client.last_step} "
@@ -620,6 +629,19 @@ def process_job(
         log(f"Warning: skipping {filename} ({reason}).")
         return "offline", last_printed_at, reason, last_bt_reset_ts
 
+    printer_name = str(
+        job_meta.get("queue")
+        or (
+            "NIIMBOT_B1"
+            if ptype == "niimbot_b1"
+            else "NIIMBOT_D110"
+            if ptype == "niimbot_d110"
+            else "iDPRT_MT610"
+        )
+    )
+    job_meta["queue"] = printer_name
+    job_meta["mac"] = mac
+
     ms = mac_state.setdefault(
         mac,
         {
@@ -637,10 +659,65 @@ def process_job(
         current_job=job_meta,
         last_printed_at=last_printed_at,
         last_error=None,
+        active_printer=printer_name,
+        active_mac=mac,
     )
 
     def can_reset_bt() -> bool:
         return last_bt_reset_ts is None or (time.monotonic() - last_bt_reset_ts) >= BT_RESET_COOLDOWN_S
+
+    # Use BLE GATT FIRST for dual-mode NIIMBOT D110 so BlueZ never caches the
+    # shared MAC (e.g. 06:15:EA:F7:A8:C1) as Classic BR/EDR before BLE scanning.
+    ble_attempted = False
+    ble_fail_reason: str | None = None
+    if model == "d110" and not _stop_event.is_set():
+        ble_attempted = True
+        log(f"Attempting BLE GATT first for {printer_name} ({mac})...")
+
+        def _mark_ble_printing() -> None:
+            write_status(
+                state="printing",
+                queued_count=pending_count,
+                current_job=job_meta,
+                last_printed_at=last_printed_at,
+                last_error=None,
+                active_printer=printer_name,
+                active_mac=mac,
+            )
+
+        ble_bytes, ble_exc, ble_rx = stream_niimbot_ble(
+            mac, path, "d110", queue=printer_name, on_connected=_mark_ble_printing
+        )
+        if ble_bytes > 0:
+            if ble_exc is not None:
+                log(
+                    f"Warning: BLE send[{ptype}](bytes_sent={ble_bytes}): {ble_exc} for {filename}; "
+                    "removing job to prevent duplicate printing."
+                )
+            record_recent_job(job_meta.get("sha256"))
+            remove_spool_file(path)
+            printed_at = utc_now_iso()
+            ms["consecutive_fails"] = 0
+            ms["next_retry_at"] = 0.0
+            ms["last_offline_count"] = None
+            ms["last_offline_log_ts"] = 0.0
+            log(
+                f"Printed [{ptype}] {filename} ({ble_bytes} bytes) cleanly "
+                f"via BLE GATT (transport=BLE GATT, rx={ble_rx})."
+            )
+            remaining = len(list_pending_jobs())
+            write_status(
+                state="idle" if remaining == 0 else "waiting_for_printer",
+                queued_count=remaining,
+                current_job=None,
+                last_printed_at=printed_at,
+                last_error=None,
+                active_printer=None,
+                active_mac=None,
+            )
+            return "printed", printed_at, None, last_bt_reset_ts
+        ble_fail_reason = getattr(ble_exc, "strerror", None) or str(ble_exc) or "BLE GATT failed"
+        log(f"NIIMBOT D110 BLE GATT failed ({ble_fail_reason}); falling back to Classic RFCOMM...")
 
     ran_sdp = False
     sdp_ealready = False
@@ -680,8 +757,8 @@ def process_job(
         reason = getattr(conn_exc, "strerror", None) or str(conn_exc) or conn_exc.__class__.__name__
         is_ealready = err_no == errno.EALREADY or "already in progress" in str(conn_exc).lower()
 
-        # For D110, try BLE GATT fallback before marking offline or waiting on 4-fail resets.
-        if model == "d110" and not is_ealready and not _stop_event.is_set():
+        # For D110, try BLE GATT fallback only if BLE wasn't already tried first.
+        if model == "d110" and not ble_attempted and not is_ealready and not _stop_event.is_set():
             queue_name = str(job_meta.get("queue") or "NIIMBOT_D110")
             log(f"D110 RFCOMM connect failed ({reason}); attempting BLE GATT fallback...")
             write_status(
@@ -690,6 +767,8 @@ def process_job(
                 current_job=job_meta,
                 last_printed_at=last_printed_at,
                 last_error=None,
+                active_printer=printer_name,
+                active_mac=mac,
             )
             ble_bytes, ble_exc, ble_rx = stream_niimbot_ble(mac, path, "d110", queue=queue_name)
             if ble_bytes > 0:
@@ -716,10 +795,14 @@ def process_job(
                     current_job=None,
                     last_printed_at=printed_at,
                     last_error=None,
+                    active_printer=None,
+                    active_mac=None,
                 )
                 return "printed", printed_at, None, last_bt_reset_ts
             ble_reason = getattr(ble_exc, "strerror", None) or str(ble_exc) or "BLE GATT failed"
             reason = f"{reason}; BLE GATT: {ble_reason}"
+        elif ble_fail_reason:
+            reason = f"BLE GATT: {ble_fail_reason}; RFCOMM: {reason}"
 
         ms["consecutive_fails"] += 1
 
@@ -768,6 +851,8 @@ def process_job(
             current_job=job_meta,
             last_printed_at=last_printed_at,
             last_error=phase_err,
+            active_printer=printer_name,
+            active_mac=mac,
         )
         return "offline", last_printed_at, phase_err, last_bt_reset_ts
 
@@ -780,6 +865,8 @@ def process_job(
         current_job=job_meta,
         last_printed_at=last_printed_at,
         last_error=None,
+        active_printer=printer_name,
+        active_mac=mac,
     )
     log(
         f"Connected to {ptype} ({mac}) on RFCOMM channel {channel}; "
@@ -827,8 +914,9 @@ def process_job(
             record_recent_job(job_meta.get("sha256"))
             remove_spool_file(path)
 
-    # D110 returned 0 ACKs to RFCOMM heartbeat/get_info probe: fall back to BLE GATT.
-    if model == "d110" and probe_zero_ack and bytes_sent == 0 and not _stop_event.is_set():
+    # D110 returned 0 ACKs to RFCOMM heartbeat/get_info probe: fall back to BLE GATT
+    # only if BLE wasn't already attempted first.
+    if model == "d110" and not ble_attempted and probe_zero_ack and bytes_sent == 0 and not _stop_event.is_set():
         queue_name = str(job_meta.get("queue") or "NIIMBOT_D110")
         log("NIIMBOT D110 RFCOMM probe returned 0 ACKs; falling back to BLE GATT...")
         bytes_sent, send_exc, rx_summary = stream_niimbot_ble(mac, path, "d110", queue=queue_name)
@@ -860,11 +948,15 @@ def process_job(
             current_job=None,
             last_printed_at=printed_at,
             last_error=None,
+            active_printer=None,
+            active_mac=None,
         )
         return "printed", printed_at, None, last_bt_reset_ts
 
     err_no = getattr(send_exc, "errno", None)
     err_reason = getattr(send_exc, "strerror", None) or str(send_exc) or "send failed"
+    if ble_fail_reason:
+        err_reason = f"BLE GATT: {ble_fail_reason}; RFCOMM: {err_reason}"
     phase_err = f"{ptype} send(ch={channel}, bytes_sent=0): {err_reason}"
     now = time.monotonic()
     should_log = (
@@ -891,6 +983,8 @@ def process_job(
         current_job=job_meta,
         last_printed_at=last_printed_at,
         last_error=phase_err,
+        active_printer=printer_name,
+        active_mac=mac,
     )
     return "retry", last_printed_at, phase_err, last_bt_reset_ts
 

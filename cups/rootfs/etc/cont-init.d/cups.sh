@@ -473,6 +473,7 @@ NIIMBOT_D110_MAC=$(jq -r '.niimbot_d110_mac // empty' /data/options.json 2>/dev/
             local raw_mac="$3"
             local ppd="$4"
             local desc="$5"
+            local default_media="$6"
             [ -n "$raw_mac" ] && [ -f "$ppd" ] || return 0
             local hex
             hex=$(printf '%s' "$raw_mac" | tr -d ':-' | tr '[:lower:]' '[:upper:]')
@@ -480,19 +481,24 @@ NIIMBOT_D110_MAC=$(jq -r '.niimbot_d110_mac // empty' /data/options.json 2>/dev/
                 echo "Warning: invalid MAC '${raw_mac}' for ${qname}; skipping auto-provision."
                 return 0
             fi
-            echo "Auto-provisioning ${qname} queue (niimbotbt://${model}/${hex})..."
+            echo "Auto-provisioning ${qname} queue (niimbotbt://${model}/${hex}, default=${default_media:-ppd})..."
+            local media_args=()
+            if [ -n "$default_media" ]; then
+                media_args=(-o "PageSize=${default_media}" -o "media-default=${default_media}")
+            fi
             lpadmin -p "$qname" -E \
                 -v "niimbotbt://${model}/${hex}" \
                 -P "$ppd" \
                 -D "$desc" \
                 -o printer-is-shared=true \
-                -o printer-error-policy=abort-job || true
+                -o printer-error-policy=abort-job \
+                "${media_args[@]}" || true
             cupsaccept "$qname" || true
             cupsenable "$qname" || true
         }
 
-        provision_niimbot_queue "NIIMBOT_B1" "b1" "$NIIMBOT_B1_MAC" "/usr/share/cups/model/NIIMBOT_B1.ppd" "NIIMBOT B1 Label Printer"
-        provision_niimbot_queue "NIIMBOT_D110" "d110" "$NIIMBOT_D110_MAC" "/usr/share/cups/model/NIIMBOT_D110.ppd" "NIIMBOT D110 Label Printer"
+        provision_niimbot_queue "NIIMBOT_B1" "b1" "$NIIMBOT_B1_MAC" "/usr/share/cups/model/NIIMBOT_B1.ppd" "NIIMBOT B1 Label Printer" "Label50x30"
+        provision_niimbot_queue "NIIMBOT_D110" "d110" "$NIIMBOT_D110_MAC" "/usr/share/cups/model/NIIMBOT_D110.ppd" "NIIMBOT D110 Label Printer" "Label12x40"
 
         while IFS= read -r queue; do
             [ -n "$queue" ] || continue
@@ -516,7 +522,7 @@ NIIMBOT_D110_MAC=$(jq -r '.niimbot_d110_mac // empty' /data/options.json 2>/dev/
                 fi
                 if [ -n "$psize" ]; then
                     echo "Applying default media '${psize}' to queue '${qname}'..."
-                    lpadmin -p "$qname" -o "media-default=${psize}" -o "PageSize=${psize}" || true
+                    lpadmin -p "$qname" -o "PageSize=${psize}" -o "media-default=${psize}" || true
                 fi
             done < <(jq -r 'keys[]' "$SETTINGS_FILE" 2>/dev/null || true)
         fi

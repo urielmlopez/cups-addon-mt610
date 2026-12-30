@@ -117,6 +117,8 @@ def read_spooler_status() -> dict:
         "last_error": None,
         "updated_at": None,
         "configured": bool(bt_mac or b1_mac or d110_mac),
+        "active_printer": None,
+        "active_mac": None,
         "bluetooth_mac": bt_mac,
         "niimbot_b1_mac": b1_mac,
         "niimbot_d110_mac": d110_mac,
@@ -321,7 +323,7 @@ def get_printers() -> list[dict]:
         if rc_o == 0:
             opts = parse_lpoptions(out_o)
             entry["shared"] = opts.get("printer-is-shared", "false").lower() == "true"
-            entry["default_media"] = opts.get("media") or opts.get("PageSize")
+            entry["default_media"] = opts.get("media-default") or opts.get("media") or opts.get("PageSize")
             if opts.get("printer-info"):
                 entry["display_name"] = opts["printer-info"]
         saved = saved_all.get(name) if isinstance(saved_all.get(name), dict) else {}
@@ -497,7 +499,7 @@ def update_printer_settings(raw_name: str, body: dict) -> tuple[bool, dict, int]
     if entry["display_name"]:
         lp_cmd.extend(["-D", entry["display_name"]])
     if entry["paper_size"]:
-        lp_cmd.extend(["-o", f"media-default={entry['paper_size']}", "-o", f"PageSize={entry['paper_size']}"])
+        lp_cmd.extend(["-o", f"PageSize={entry['paper_size']}", "-o", f"media-default={entry['paper_size']}"])
     rc, _, lp_err = run_cmd(lp_cmd)
     if rc != 0:
         return False, {
@@ -1670,13 +1672,28 @@ INDEX_HTML = r"""<!DOCTYPE html>
     document.getElementById("mPrintersSub").textContent =
       printers.length ? `${sharedCount} shared via AirPrint` : "No queues configured";
 
+    const activeJob = spooler.current_job || null;
+    const activeType = activeJob?.printer_type || "";
+    const activePrinter = spooler.active_printer || activeJob?.queue || (
+      activeType === "niimbot_d110" ? "NIIMBOT_D110"
+      : activeType === "niimbot_b1" ? "NIIMBOT_B1"
+      : activeType === "mt610" ? "iDPRT_MT610"
+      : "Printer"
+    );
+    const activeMac = spooler.active_mac || activeJob?.mac || (
+      activeType === "niimbot_d110" ? spooler.niimbot_d110_mac
+      : activeType === "niimbot_b1" ? spooler.niimbot_b1_mac
+      : activeType === "mt610" ? spooler.bluetooth_mac
+      : null
+    ) || spooler.bluetooth_mac || "Bluetooth";
+
     const mSpool = document.getElementById("mSpool");
     mSpool.textContent = String(waiting);
     mSpool.className = "metric-val" + (waiting > 0 ? " text-amber" : "");
     document.getElementById("mSpoolSub").textContent =
-      spooler.state === "printing" ? "Streaming over Bluetooth..."
-      : spooler.state === "connecting" ? "Connecting to MT610..."
-      : waiting > 0 ? "Waiting for MT610 power-on"
+      spooler.state === "printing" ? `Streaming to ${activePrinter}...`
+      : spooler.state === "connecting" ? `Connecting to ${activePrinter}...`
+      : waiting > 0 ? `Waiting for ${activePrinter} power-on`
       : "Idle · Zero BT traffic";
 
     const mAvahi = document.getElementById("mAvahi");
@@ -1704,7 +1721,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     const banner = document.getElementById("spoolBanner");
     if (waiting > 0 && spooler.last_error) {
       banner.style.display = "flex";
-      banner.innerHTML = `<span>Waiting for MT610 (${esc(spooler.bluetooth_mac || "Bluetooth")}): ${esc(spooler.last_error)}</span><span>Retrying every 15s</span>`;
+      banner.innerHTML = `<span>Waiting for ${esc(activePrinter)} (${esc(activeMac)}): ${esc(spooler.last_error)}</span><span>Retrying every 15s</span>`;
     } else {
       banner.style.display = "none";
     }
@@ -1756,7 +1773,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     document.getElementById("spoolCountBadge").textContent = String(jobs.length);
     const sContainer = document.getElementById("spoolContainer");
     if (!jobs.length) {
-      sContainer.innerHTML = `<div class="empty"><strong>Spool is empty</strong>Bluetooth radio is idle. Print from AirPrint anytime — jobs will queue here if the MT610 is powered off.</div>`;
+      sContainer.innerHTML = `<div class="empty"><strong>Spool is empty</strong>Bluetooth radio is idle. Print from AirPrint anytime — jobs will queue here if a printer is powered off.</div>`;
       return;
     }
 
